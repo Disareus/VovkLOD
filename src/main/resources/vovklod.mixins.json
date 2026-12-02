@@ -1,0 +1,16 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.disareus.vovklod.platform.mixin",
+  "plugin": "com.disareus.vovklod.platform.mixin.VovklodMixinPlugin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "MixinRenderSectionManager",
+    "MixinClientPacketListener",
+    "AccessorSectionBlocksUpdatePacket",
+    "MixinIrisCameraUniforms"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

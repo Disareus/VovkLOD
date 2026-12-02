@@ -1,0 +1,22 @@
+{
+  "vovklod.notice.iris_disabled": "VovKLod призупинив рендеринг LOD через активний пакет шейдерів Iris.",
+  "vovklod.notice.multiplayer_disabled": "VovKLod вимкнув рендеринг і захоплення LOD на віддалених серверах у версії v1.0.",
+  "vovklod.notice.quota_softcap": "Активні регіони VovKLod перевищують %s МБ; очищення всередині активного радіуса призупинено.",
+  "vovklod.config.lodRenderDistanceChunks": "Дальність рендерингу LOD (чанки)",
+  "vovklod.config.maxCacheSizeMb": "Максимальний розмір кешу (МБ)",
+  "vovklod.config.enableRendering": "Увімкнути рендеринг LOD",
+  "vovklod.config.enableCapture": "Увімкнути захоплення відвіданих чанків",
+  "vovklod.config.lodBlockQuality": "Якість блоків LOD",
+  "vovklod.config.lodTextureDetail": "Деталізація текстур LOD",
+  "vovklod.config.turboPreloadMode": "Режим Turbo LOD передзавантаження",
+  "vovklod.config.turboPreloadRadiusChunks": "Радіус Turbo LOD передзавантаження (чанки)",
+  "vovklod.config.turboPreloadConcurrency": "Паралелізм Turbo LOD передзавантаження",
+  "vovklod.config.turboPreloadMaxServerMspt": "Макс. MSPT сервера для Turbo LOD",
+  "vovklod.hud.stats": "VovKLod: тайли=%s/%s | vram=%sМБ | staging=%sМБ | маска=%s | turbo=%s (+%s)",
+  "vovklod.command.debug.overlay": "Налагоджувальне накладання VovKLod: %s",
+  "vovklod.command.debug.stats": "Статистика VovKLod — Тайли: %s/%s | VRAM: %s МБ | Staging: %s МБ | Виклики: %s | Маска: %s | Втрачено: %s | Turbo: %s зген. (%s в роботі)",
+  "vovklod.command.turbo.set": "Режим Turbo передзавантаження VovKLod встановлено: %s",
+  "vovklod.command.purge.started": "Очищення кешу VovKLod для поточного сеансу Верхнього світу...",
+  "vovklod.command.purge.completed": "Кеш VovKLod очищено; активні чанки повторно поставлено в чергу.",
+  "vovklod.command.purge.unavailable": "Сеанс VovKLod неактивний; очищення кешу пропущено."
+}

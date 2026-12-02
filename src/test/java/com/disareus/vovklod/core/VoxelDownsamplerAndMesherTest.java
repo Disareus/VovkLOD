@@ -1,0 +1,644 @@
+package com.disareus.vovklod.core;
+
+import com.disareus.vovklod.core.downsample.VoxelMipDownsampler;
+import com.disareus.vovklod.core.mesh.ColorResolver;
+import com.disareus.vovklod.core.mesh.LodBlockQuality;
+import com.disareus.vovklod.core.mesh.VoxelGreedyMesher;
+import com.disareus.vovklod.core.model.CanonicalPalette;
+import com.disareus.vovklod.core.model.VoxelChunkSnapshot;
+import com.disareus.vovklod.core.model.VoxelSection;
+import com.disareus.vovklod.producer.NoiseColumnLodGenerator;
+import com.disareus.vovklod.render.gl.BlockTextureArray;
+import org.junit.jupiter.api.Test;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class VoxelDownsamplerAndMesherTest {
+
+    @Test
+    void mergesSolid16CubeIntoSixQuadsViaSixFaceGreedyMesher() {
+        CanonicalPalette blocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette biomes = new CanonicalPalette("minecraft:plains");
+        int stone = blocks.getOrRegister("minecraft:stone");
+        int plains = biomes.getOrRegister("minecraft:plains");
+
+        // Place solid uniform 16x16x16 cube at section y=0 (worldY = 0..15) inside chunk (0,0) of a 4x4 tile.
+        // minSectionY = -4 (minBuildHeight = -64), so y=0 is well above -64 -> all 6 exterior faces emit!
+        int secCount = 8; // y = -64..63
+        VoxelSection[] sections = new VoxelSection[secCount];
+        for (int i = 0; i < secCount; i++) {
+            sections[i] = VoxelSection.EMPTY;
+        }
+        sections[4] = VoxelSection.ofUniform(VoxelSection.pack(stone, plains, 15, 0, false, false));
+
+        VoxelChunkSnapshot[] tileChunks = new VoxelChunkSnapshot[16];
+        tileChunks[0] = new VoxelChunkSnapshot(0, 0, -4, secCount, blocks, biomes, sections);
+
+        CanonicalPalette unifiedBlocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette unifiedBiomes = new CanonicalPalette("minecraft:plains");
+        VoxelMipDownsampler.VoxelVolume volume1x =
+                VoxelGreedyMesher.buildTileVolume(tileChunks, unifiedBlocks, unifiedBiomes);
+        assertNotNull(volume1x);
+
+        ByteBuffer vOut = ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.nativeOrder());
+        ByteBuffer iOut = ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.nativeOrder());
+        ColorResolver resolver = (blk, bio, flags, top) -> 0x7F7F7F;
+
+        VoxelGreedyMesher.MeshResult res = VoxelGreedyMesher.buildTileMesh(
+                volume1x, unifiedBlocks, unifiedBiomes, resolver, -64, 1, vOut, iOut);
+
+        assertFalse(res.overflowed());
+        assertEquals(12, VoxelGreedyMesher.VERTEX_STRIDE_BYTES);
+        assertEquals(24, res.vertexCount(), "16x16x16 uniform cube must greedy-merge to 6 quads = 24 vertices");
+        assertEquals(36, res.indexCount(), "6 quads = 36 indices");
+        assertEquals(36, res.opaqueIndexCount());
+        assertArrayEquals(new int[]{1, 1, 1, 1, 1, 1}, res.opaqueDirQuads(),
+                "Each of the 6 directional buckets (+Y,+Z,+X,-Z,-X,-Y) must contain exactly 1 quad");
+        assertArrayEquals(new int[]{0, 0, 0, 0, 0}, res.waterDirQuads());
+    }
+
+    @Test
+    void isotropic3dDownsamplerPreservesFloatingIslandStrataFoliageAndAirGap() {
+        CanonicalPalette blocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette biomes = new CanonicalPalette("minecraft:taiga");
+        int stone = blocks.getOrRegister("minecraft:stone");
+        int log = blocks.getOrRegister("minecraft:spruce_log");
+        int leaves = blocks.getOrRegister("minecraft:spruce_leaves");
+        int snow = blocks.getOrRegister("minecraft:snow_block");
+        int taiga = biomes.getOrRegister("minecraft:taiga");
+
+        int size = 16; // 16x16x16 volume for unit MIP verification
+        int[] vox = new int[size * size * size];
+        // Island slab at y=8..9 (stone at y=8, snow/leaves/log at y=9..13), empty air at y=0..7 underneath!
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                vox[(8 * size + z) * size + x] = VoxelSection.pack(stone, taiga, 4, 0, false, false, false);
+                vox[(9 * size + z) * size + x] = VoxelSection.pack(stone, taiga, 4, 0, false, false, false);
+            }
+        }
+        // Spruce tree & snow on top of island (x=0..3, z=0..3, y=10..13)
+        for (int y = 10; y <= 11; y++) {
+            for (int z = 0; z < 2; z++) {
+                for (int x = 0; x < 2; x++) {
+                    vox[(y * size + z) * size + x] = VoxelSection.pack(log, taiga, 8, 0, false, false, true);
+                }
+            }
+        }
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                vox[(12 * size + z) * size + x] = VoxelSection.pack(leaves, taiga, 12, 0, false, false, true);
+                vox[(13 * size + z) * size + x] = VoxelSection.pack(snow, taiga, 15, 0, false, true, true);
+            }
+        }
+
+        VoxelMipDownsampler.VoxelVolume vol1x = new VoxelMipDownsampler.VoxelVolume(size, size, size, 0, 1, vox);
+        VoxelMipDownsampler.VoxelVolume vol2x = VoxelMipDownsampler.downsample(vol1x, 2);
+
+        // Air underneath island at y=0..3 (MIP2 y=0..3) MUST remain AIR (no stalactite column merging)
+        for (int py = 0; py < 4; py++) {
+            assertTrue(VoxelSection.isAir(vol2x.get(0, py, 0)), "Expected empty air beneath floating island at py=" + py);
+        }
+        // MIP2 y=4 covers world y=8..9 (stone)
+        assertEquals(stone, VoxelSection.blockId(vol2x.get(0, 4, 0)));
+        // MIP2 y=5 covers world y=10..11 (spruce log)
+        assertEquals(log, VoxelSection.blockId(vol2x.get(0, 5, 0)));
+        // MIP2 y=6 covers world y=12..13 -> sky-exposed upper snow must beat lower leaves!
+        assertEquals(snow, VoxelSection.blockId(vol2x.get(0, 6, 0)));
+
+        // Even at stride=4, island underside y=0..1 remains air and terrain exists above y=2..3
+        VoxelMipDownsampler.VoxelVolume vol4x = VoxelMipDownsampler.downsample(vol1x, 4);
+        assertTrue(VoxelSection.isAir(vol4x.get(0, 0, 0)));
+        assertTrue(VoxelSection.isAir(vol4x.get(0, 1, 0)));
+        assertTrue(VoxelSection.isOpaque(vol4x.get(0, 2, 0)));
+        assertEquals(snow, VoxelSection.blockId(vol4x.get(0, 3, 0)));
+    }
+
+    @Test
+    void computesSmooth3dAoAndSplitsTwoPassWaterWithDepth() {
+        CanonicalPalette blocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette biomes = new CanonicalPalette("minecraft:ocean");
+        int stone = blocks.getOrRegister("minecraft:stone");
+        int water = blocks.getOrRegister("minecraft:water");
+        int ocean = biomes.getOrRegister("minecraft:ocean");
+
+        // Build 64x16x64 volume (stride 1): stone floor at y=0, step block at (1,1,1) for AO, and water pool at (10..11, 1..5, 10..11)
+        int sx = 64, sy = 16, sz = 64;
+        int[] voxels = new int[sx * sy * sz];
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                voxels[(0 * sz + z) * sx + x] = VoxelSection.pack(stone, ocean, 15, 0, false, true);
+            }
+        }
+        // Raised stone neighbor at (1,1,1) creating corner AO on top faces of (0,0,0), (1,0,0), (0,0,1)
+        voxels[(1 * sz + 1) * sx + 1] = VoxelSection.pack(stone, ocean, 15, 0, false, true);
+
+        // Submerged stone seafloor at (10,0,10) and 4 blocks of water above y=1..4
+        voxels[(0 * sz + 10) * sx + 10] = VoxelSection.pack(stone, ocean, 8, 0, false, false);
+        for (int y = 1; y <= 4; y++) {
+            voxels[(y * sz + 10) * sx + 10] = VoxelSection.pack(water, ocean, 15, 0, true, y == 4);
+        }
+
+        VoxelMipDownsampler.VoxelVolume vol = new VoxelMipDownsampler.VoxelVolume(sx, sy, sz, 0, 1, voxels);
+        ByteBuffer vOut = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.nativeOrder());
+        ByteBuffer iOut = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.nativeOrder());
+        ColorResolver resolver = (blk, bio, flags, top) -> 0x4080C0;
+
+        VoxelGreedyMesher.MeshResult res = VoxelGreedyMesher.buildTileMesh(
+                vol, blocks, biomes, resolver, 0, 1, vOut, iOut);
+
+        assertFalse(res.overflowed());
+        assertTrue(res.opaqueIndexCount() > 0);
+        assertTrue(res.indexCount() > res.opaqueIndexCount(), "Water quads must be emitted after opaqueIndexCount");
+
+        vOut.flip();
+        boolean sawOccludedVertex = false;
+        boolean sawWaterDepth4 = false;
+        for (int i = 0; i < res.vertexCount(); i++) {
+            vOut.position(i * VoxelGreedyMesher.VERTEX_STRIDE_BYTES);
+            vOut.getInt(); // packed posAttr
+            vOut.get(); // R
+            vOut.get(); // G
+            vOut.get(); // B
+            int aoAlpha = Byte.toUnsignedInt(vOut.get());
+            int flags = vOut.getInt();
+            boolean isWater = (flags & (1 << 29)) != 0;
+            if (!isWater && aoAlpha < 255) {
+                sawOccludedVertex = true;
+            }
+            if (isWater) {
+                int waterDepth = (flags >>> 16) & 0x1F;
+                if (waterDepth == 4) {
+                    sawWaterDepth4 = true;
+                }
+            }
+        }
+        assertTrue(sawOccludedVertex, "3D Smooth AO must darken vertices adjacent to raised stone block");
+        assertTrue(sawWaterDepth4, "Top water face must encode 4-block water depth");
+    }
+
+    @Test
+    void enforcesLodBlockQualityStrideAndHysteresisBands() {
+        // LOW: (8, 36, 88, 184), HIGH: (28, 68, 136, 256)
+        assertEquals(1, VoxelGreedyMesher.selectStride(0, 0, LodBlockQuality.LOW));
+        assertEquals(2, VoxelGreedyMesher.selectStride(12, 0, LodBlockQuality.LOW));
+        assertEquals(1, VoxelGreedyMesher.selectStride(0, 0, LodBlockQuality.HIGH));
+        assertEquals(1, VoxelGreedyMesher.selectStride(27, 0, LodBlockQuality.HIGH));
+        // Hysteresis keeps stride 1 until 28 + 4 = 32
+        assertEquals(1, VoxelGreedyMesher.selectStride(30, 1, LodBlockQuality.HIGH));
+        assertEquals(2, VoxelGreedyMesher.selectStride(32, 1, LodBlockQuality.HIGH));
+        assertEquals(2, VoxelGreedyMesher.selectStride(26, 2, LodBlockQuality.HIGH));
+        assertEquals(1, VoxelGreedyMesher.selectStride(23, 2, LodBlockQuality.HIGH));
+        assertEquals(8, VoxelGreedyMesher.selectStride(160, 0, LodBlockQuality.HIGH));
+        assertEquals(16, VoxelGreedyMesher.selectStride(280, 0, LodBlockQuality.HIGH));
+    }
+
+    @Test
+    void realistic4x4TerrainTileMeshesUnderBudgetInLod0() {
+        CanonicalPalette blocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette biomes = new CanonicalPalette("minecraft:forest");
+        int stone = blocks.getOrRegister("minecraft:stone");
+        int grass = blocks.getOrRegister("minecraft:grass_block");
+        int leaves = blocks.getOrRegister("minecraft:oak_leaves");
+        int forest = biomes.getOrRegister("minecraft:forest");
+
+        int sx = 64, sy = 96, sz = 64;
+        int[] voxels = new int[sx * sy * sz];
+        for (int z = 0; z < sz; z++) {
+            for (int x = 0; x < sx; x++) {
+                int h = 48 + (int) Math.round(12.0 * Math.sin(x * 0.14) * Math.cos(z * 0.14));
+                for (int y = 0; y < h; y++) {
+                    int blk = (y == h - 1) ? grass : stone;
+                    voxels[(y * sz + z) * sx + x] = VoxelSection.pack(blk, forest, y == h - 1 ? 15 : 0, 0, false, y == h - 1);
+                }
+                if ((x % 7 == 0) && (z % 7 == 0)) {
+                    for (int dy = 0; dy < 3; dy++) {
+                        int ly = h + dy;
+                        voxels[(ly * sz + z) * sx + x] = VoxelSection.pack(leaves, forest, 15, 0, false, dy == 2, true);
+                    }
+                }
+            }
+        }
+
+        VoxelMipDownsampler.VoxelVolume volume1x = new VoxelMipDownsampler.VoxelVolume(sx, sy, sz, -64, 1, voxels);
+        ByteBuffer vOut = ByteBuffer.allocateDirect(4 * 1024 * 1024).order(ByteOrder.nativeOrder());
+        ByteBuffer iOut = ByteBuffer.allocateDirect(1536 * 1024).order(ByteOrder.nativeOrder());
+        ColorResolver resolver = (blk, bio, flags, top) -> 0x60A040;
+
+        // Warmup so HotSpot C2 compiles the 6-face binary greedy loops cleanly
+        for (int i = 0; i < 3; i++) {
+            vOut.clear();
+            iOut.clear();
+            VoxelGreedyMesher.buildTileMesh(volume1x, blocks, biomes, resolver, -64, 1, vOut, iOut);
+        }
+        vOut.clear();
+        iOut.clear();
+        long startNs = System.nanoTime();
+        VoxelGreedyMesher.MeshResult res = VoxelGreedyMesher.buildTileMesh(
+                volume1x, blocks, biomes, resolver, -64, 1, vOut, iOut);
+        long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+
+        assertFalse(res.overflowed(), "Realistic LOD0 tile must fit 4MB vertex / 1.5MB index buffers");
+        assertTrue(res.indexCount() > 0);
+        assertTrue(elapsedMs < 150L, "LOD0 greedy mesh build took " + elapsedMs + " ms");
+    }
+
+    @Test
+    void tileBorderMasksCullInterTileBoundaryWallsAcrossAllFourSides() {
+        CanonicalPalette blocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette biomes = new CanonicalPalette("minecraft:plains");
+        int stone = blocks.getOrRegister("minecraft:stone");
+        int plains = biomes.getOrRegister("minecraft:plains");
+        int solidVoxel = VoxelSection.pack(stone, plains, 15, 0, false, true);
+
+        // Fill all 16 interior chunks of 4x4 tile (0,0) with uniform stone at section y=0 (worldY = 0..15)
+        VoxelChunkSnapshot[] interior = new VoxelChunkSnapshot[16];
+        for (int i = 0; i < 16; i++) {
+            VoxelSection[] secs = new VoxelSection[8];
+            for (int s = 0; s < 8; s++) {
+                secs[s] = (s == 4) ? VoxelSection.ofUniform(solidVoxel) : VoxelSection.EMPTY;
+            }
+            interior[i] = new VoxelChunkSnapshot(i & 3, i >>> 2, -4, 8, blocks, biomes, secs);
+        }
+
+        CanonicalPalette unifiedBlocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette unifiedBiomes = new CanonicalPalette("minecraft:plains");
+        VoxelMipDownsampler.VoxelVolume volume1x =
+                VoxelGreedyMesher.buildTileVolume(interior, unifiedBlocks, unifiedBiomes);
+        assertNotNull(volume1x);
+
+        ByteBuffer vOut = ByteBuffer.allocateDirect(256 * 1024).order(ByteOrder.nativeOrder());
+        ByteBuffer iOut = ByteBuffer.allocateDirect(256 * 1024).order(ByteOrder.nativeOrder());
+        ColorResolver resolver = (blk, bio, flags, top) -> 0x7F7F7F;
+
+        // Without neighbor borders: entire 64x16x64 slab emits 6 faces * 16 chunks = 96 quads (384 vertices)
+        VoxelGreedyMesher.MeshResult unculled = VoxelGreedyMesher.buildTileMesh(
+                volume1x, unifiedBlocks, unifiedBiomes, resolver, -64, 1, null, vOut, iOut);
+
+        // With solid neighbor strips on all 4 edges: +X/-X/+Z/-Z tile-boundary walls are culled cleanly
+        VoxelChunkSnapshot[] solidEdge = new VoxelChunkSnapshot[]{interior[0], interior[0], interior[0], interior[0]};
+        VoxelGreedyMesher.TileBorderMasks borderMasks = VoxelGreedyMesher.buildBorderMasks(
+                solidEdge, solidEdge, solidEdge, solidEdge,
+                volume1x.minWorldY(), volume1x.sizeY(), 1);
+
+        vOut.clear();
+        iOut.clear();
+        VoxelGreedyMesher.MeshResult culled = VoxelGreedyMesher.buildTileMesh(
+                volume1x, unifiedBlocks, unifiedBiomes, resolver, -64, 1, borderMasks, vOut, iOut);
+
+        assertFalse(culled.overflowed());
+        assertTrue(culled.indexCount() < unculled.indexCount(),
+                "Border masks must cull exterior tile-seam faces (" + culled.indexCount() + " < " + unculled.indexCount() + ")");
+        // Only +Y and -Y chunk quads remain: 16 chunks * 2 faces = 32 quads = 128 vertices
+        assertEquals(128, culled.vertexCount());
+        assertEquals(0, culled.minWorldY());
+        assertEquals(16, culled.maxWorldY());
+    }
+
+    @Test
+    void oceanTileBorderMasksCullUnderwaterSeamWallsAndGreedyMergeExposedWaterSides() {
+        CanonicalPalette blocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette biomes = new CanonicalPalette("minecraft:ocean");
+        int water = blocks.getOrRegister("minecraft:water");
+        int ocean = biomes.getOrRegister("minecraft:ocean");
+        int waterVoxel = VoxelSection.pack(water, ocean, 15, 0, true, true);
+
+        // Fill all 16 chunks of a 4x4 ocean tile with uniform water at section y=0 (worldY = 0..15)
+        VoxelChunkSnapshot[] interior = new VoxelChunkSnapshot[16];
+        for (int i = 0; i < 16; i++) {
+            VoxelSection[] secs = new VoxelSection[8];
+            for (int s = 0; s < 8; s++) {
+                secs[s] = (s == 4) ? VoxelSection.ofUniform(waterVoxel) : VoxelSection.EMPTY;
+            }
+            interior[i] = new VoxelChunkSnapshot(i & 3, i >>> 2, -4, 8, blocks, biomes, secs);
+        }
+
+        CanonicalPalette unifiedBlocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette unifiedBiomes = new CanonicalPalette("minecraft:plains");
+        VoxelMipDownsampler.VoxelVolume volume1x =
+                VoxelGreedyMesher.buildTileVolume(interior, unifiedBlocks, unifiedBiomes);
+        assertNotNull(volume1x);
+
+        ByteBuffer vOut = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.nativeOrder());
+        ByteBuffer iOut = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.nativeOrder());
+        ColorResolver resolver = (blk, bio, flags, top) -> 0x3F76E4;
+
+        // Without neighbor water borders: top (16 chunk quads) + greedy-merged 4 sides (16 chunk quads) = 32 quads = 128 verts!
+        VoxelGreedyMesher.MeshResult unculled = VoxelGreedyMesher.buildTileMesh(
+                volume1x, unifiedBlocks, unifiedBiomes, resolver, -64, 1, null, vOut, iOut);
+        assertFalse(unculled.overflowed());
+        assertEquals(0, unculled.opaqueIndexCount());
+        assertEquals(128, unculled.vertexCount(),
+                "Exposed vertical water edges must greedy-merge to 16 side quads + 16 top quads = 128 vertices");
+
+        // With neighboring ocean water strips on all 4 sides: ALL underwater seam walls must be culled!
+        VoxelChunkSnapshot[] waterEdge = new VoxelChunkSnapshot[]{interior[0], interior[0], interior[0], interior[0]};
+        VoxelGreedyMesher.TileBorderMasks borderMasks = VoxelGreedyMesher.buildBorderMasks(
+                waterEdge, waterEdge, waterEdge, waterEdge,
+                volume1x.minWorldY(), volume1x.sizeY(), 1);
+
+        vOut.clear();
+        iOut.clear();
+        VoxelGreedyMesher.MeshResult culled = VoxelGreedyMesher.buildTileMesh(
+                volume1x, unifiedBlocks, unifiedBiomes, resolver, -64, 1, borderMasks, vOut, iOut);
+        assertFalse(culled.overflowed());
+        assertEquals(0, culled.opaqueIndexCount());
+        // Only the 16 top (+Y) water chunk quads remain = 64 vertices!
+        assertEquals(64, culled.vertexCount(), "Adjacent ocean border masks must cull all underwater vertical seam walls");
+        assertEquals(16, culled.minWorldY());
+        assertEquals(16, culled.maxWorldY());
+    }
+
+    @Test
+    void coarseStrideOceanSnapsToExactSeaLevel63WithZeroSeamWallsAndOpaqueRequiresFullCoverage() {
+        CanonicalPalette blocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette biomes = new CanonicalPalette("minecraft:ocean");
+        int water = blocks.getOrRegister("minecraft:water");
+        int stone = blocks.getOrRegister("minecraft:stone");
+        int ocean = biomes.getOrRegister("minecraft:ocean");
+        int waterVoxel = VoxelSection.pack(water, ocean, 15, 0, true, true);
+        int stoneVoxel = VoxelSection.pack(stone, ocean, 15, 0, false, true);
+
+        // Build Overworld-style section y=3 (worldY = 48..63) where water fills y=48..62 and y=63 is AIR!
+        int[] oceanArr = new int[VoxelSection.VOLUME];
+        for (int ly = 0; ly <= 14; ly++) {
+            for (int lz = 0; lz < 16; lz++) {
+                for (int lx = 0; lx < 16; lx++) {
+                    oceanArr[VoxelSection.index(lx, ly, lz)] = waterVoxel;
+                }
+            }
+        }
+        VoxelSection oceanSec = VoxelSection.of(oceanArr);
+        VoxelChunkSnapshot[] oceanChunks = new VoxelChunkSnapshot[16];
+        for (int i = 0; i < 16; i++) {
+            VoxelSection[] secs = new VoxelSection[8];
+            for (int s = 0; s < 8; s++) {
+                secs[s] = (s == 7) ? oceanSec : VoxelSection.EMPTY; // minSectionY=-4 -> s=7 is secY=3 (worldY 48..63)
+            }
+            oceanChunks[i] = new VoxelChunkSnapshot(i & 3, i >>> 2, -4, 8, blocks, biomes, secs);
+        }
+
+        CanonicalPalette uBlocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette uBiomes = new CanonicalPalette("minecraft:plains");
+        VoxelMipDownsampler.VoxelVolume vol1x = VoxelGreedyMesher.buildTileVolume(oceanChunks, uBlocks, uBiomes);
+        assertNotNull(vol1x);
+
+        VoxelChunkSnapshot[] edge = new VoxelChunkSnapshot[]{oceanChunks[0], oceanChunks[0], oceanChunks[0], oceanChunks[0]};
+        ByteBuffer vOut = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.nativeOrder());
+        ByteBuffer iOut = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.nativeOrder());
+        ColorResolver resolver = (blk, bio, flags, top) -> 0x3F76E4;
+
+        for (int stride : new int[]{1, 2, 4}) {
+            vOut.clear();
+            iOut.clear();
+            VoxelGreedyMesher.TileBorderMasks masks = VoxelGreedyMesher.buildBorderMasks(
+                    edge, edge, edge, edge, vol1x.minWorldY(), vol1x.sizeY() / stride, stride);
+            VoxelGreedyMesher.MeshResult res = VoxelGreedyMesher.buildTileMesh(
+                    vol1x, uBlocks, uBiomes, resolver, -64, stride, masks, vOut, iOut);
+            assertFalse(res.overflowed());
+            assertEquals(63, res.minWorldY(), "Stride " + stride + " ocean surface must sit flush at Y=63 (not Y=64)");
+            assertEquals(63, res.maxWorldY(), "Stride " + stride + " ocean surface must sit flush at Y=63 (not Y=64)");
+            assertEquals(64, res.vertexCount(), "Stride " + stride + " bordered ocean must emit only 16 top quads (zero seam walls)");
+        }
+
+        // Verify opaque border mask at stride=2 does NOT cull when neighbor only covers bottom half (y=62 stone, y=63 air)
+        int[] halfHeightArr = new int[VoxelSection.VOLUME];
+        for (int ly = 0; ly <= 14; ly++) {
+            for (int lz = 0; lz < 16; lz++) {
+                for (int lx = 0; lx < 16; lx++) {
+                    halfHeightArr[VoxelSection.index(lx, ly, lz)] = stoneVoxel;
+                }
+            }
+        }
+        VoxelSection halfSec = VoxelSection.of(halfHeightArr);
+        VoxelSection[] secs = new VoxelSection[8];
+        for (int s = 0; s < 8; s++) {
+            secs[s] = (s == 7) ? halfSec : VoxelSection.EMPTY;
+        }
+        VoxelChunkSnapshot halfChunk = new VoxelChunkSnapshot(0, 0, -4, 8, blocks, biomes, secs);
+        VoxelChunkSnapshot[] halfEdge = new VoxelChunkSnapshot[]{halfChunk, halfChunk, halfChunk, halfChunk};
+        VoxelGreedyMesher.TileBorderMasks halfMasks = VoxelGreedyMesher.buildBorderMasks(
+                halfEdge, halfEdge, halfEdge, halfEdge, 48, 8, 2);
+        // by=7 covers worldY=62..63 (only 50% opaque) -> must NOT set opaque cull bit!
+        assertEquals(0L, halfMasks.posZ()[7], "50%-covered stride=2 cell must NOT cull opaque wall (prevents X-ray slits)");
+        // by=6 covers worldY=60..61 (100% opaque) -> MUST set opaque cull bit!
+        assertNotEquals(0L, halfMasks.posZ()[6], "100%-covered stride=2 cell must still cull opaque wall");
+    }
+
+    @Test
+    void bitPackedVoxelSectionCompressesAllTiersLosslessly() {
+        int[] uniqueCounts = {1, 2, 4, 12, 80, 300};
+        int[] expectedBits = {0, 1, 2, 4, 8, 32};
+        for (int t = 0; t < uniqueCounts.length; t++) {
+            int unique = uniqueCounts[t];
+            int[] raw = new int[VoxelSection.VOLUME];
+            for (int i = 0; i < VoxelSection.VOLUME; i++) {
+                int id = (i % unique) + 1;
+                raw[i] = VoxelSection.pack(id, 0, 15, 0, false, true);
+            }
+            VoxelSection sec = VoxelSection.of(raw);
+            assertEquals(expectedBits[t], sec.bitsPerEntry(), "Unexpected bitsPerEntry for unique=" + unique);
+            if (unique <= 16 && unique > 1) {
+                assertTrue(sec.estimatedStorageBytes() <= 2200,
+                        "Paletted section with " + unique + " unique values must use <= ~2 KB, got " + sec.estimatedStorageBytes());
+            }
+            for (int i = 0; i < VoxelSection.VOLUME; i++) {
+                assertEquals(raw[i], sec.getByIndex(i), "Mismatch at idx=" + i + " for unique=" + unique);
+            }
+            int[] unpacked = new int[VoxelSection.VOLUME];
+            sec.unpackInto(unpacked);
+            assertArrayEquals(raw, unpacked);
+            assertEquals(sec, VoxelSection.of(unpacked));
+            assertEquals(sec.hashCode(), VoxelSection.of(unpacked).hashCode());
+        }
+    }
+
+    @Test
+    void directPerSectionCoarseBuilderMatchesFull1xDownsampleAndSupportsNullIndexOut() {
+        CanonicalPalette blocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette biomes = new CanonicalPalette("minecraft:ocean");
+        int stone = blocks.getOrRegister("minecraft:stone");
+        int grass = blocks.getOrRegister("minecraft:grass_block");
+        int water = blocks.getOrRegister("minecraft:water");
+        int ocean = biomes.getOrRegister("minecraft:ocean");
+
+        // Build mixed ocean + island 4x4 tile across section y=2..4 (worldY 32..79)
+        VoxelChunkSnapshot[] chunks = new VoxelChunkSnapshot[16];
+        for (int i = 0; i < 16; i++) {
+            int lcx = i & 3;
+            int lcz = i >>> 2;
+            VoxelSection[] secs = new VoxelSection[8];
+            for (int s = 0; s < 8; s++) secs[s] = VoxelSection.EMPTY;
+            secs[6] = VoxelSection.ofUniform(VoxelSection.pack(stone, ocean, 4, 0, false, false)); // secY=2 (32..47)
+            int[] s7 = new int[VoxelSection.VOLUME]; // secY=3 (48..63)
+            for (int ly = 0; ly < 16; ly++) {
+                for (int lz = 0; lz < 16; lz++) {
+                    for (int lx = 0; lx < 16; lx++) {
+                        boolean island = (lcx == 1 && lcz == 1);
+                        if (island) {
+                            int blk = (ly == 15) ? grass : stone;
+                            s7[VoxelSection.index(lx, ly, lz)] = VoxelSection.pack(blk, ocean, ly == 15 ? 15 : 4, 0, false, ly == 15);
+                        } else if (ly <= 14) { // Overworld ocean up to worldY=62 (surface Y=63)
+                            s7[VoxelSection.index(lx, ly, lz)] = VoxelSection.pack(water, ocean, 15, 0, true, ly == 14);
+                        }
+                    }
+                }
+            }
+            secs[7] = VoxelSection.of(s7);
+            chunks[i] = new VoxelChunkSnapshot(lcx, lcz, -4, 8, blocks, biomes, secs);
+        }
+
+        ColorResolver resolver = (blk, bio, flags, top) -> 0x4080C0;
+        ByteBuffer vRef = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.nativeOrder());
+        ByteBuffer iRef = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.nativeOrder());
+        ByteBuffer vFast = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.nativeOrder());
+
+        for (int stride : new int[]{2, 4, 8, 16}) {
+            CanonicalPalette refBlocks = new CanonicalPalette("minecraft:air");
+            CanonicalPalette refBiomes = new CanonicalPalette("minecraft:plains");
+            VoxelMipDownsampler.VoxelVolume vol1x = VoxelGreedyMesher.buildTileVolume(chunks, refBlocks, refBiomes);
+            VoxelMipDownsampler.VoxelVolume expectedGrid = VoxelMipDownsampler.downsample(vol1x, stride);
+
+            CanonicalPalette fastBlocks = new CanonicalPalette("minecraft:air");
+            CanonicalPalette fastBiomes = new CanonicalPalette("minecraft:plains");
+            VoxelMipDownsampler.VolumeWithWaterDrops direct =
+                    VoxelGreedyMesher.buildCoarseTileVolume(chunks, fastBlocks, fastBiomes, stride);
+            assertNotNull(direct);
+            assertArrayEquals(expectedGrid.voxels(), direct.volume().voxels(),
+                    "Per-section coarse MIP voxels must match full 1x downsample bit-for-bit at stride=" + stride);
+
+            vRef.clear();
+            iRef.clear();
+            vFast.clear();
+            VoxelGreedyMesher.MeshResult resRef = VoxelGreedyMesher.buildTileMesh(
+                    vol1x, refBlocks, refBiomes, resolver, -64, stride, null, vRef, iRef);
+            VoxelGreedyMesher.MeshResult resFast = VoxelGreedyMesher.buildTileMeshFromGrid(
+                    direct.volume(), direct.waterTopDrops(), fastBlocks, fastBiomes, resolver, -64, null, vFast, null);
+
+            assertEquals(resRef.vertexCount(), resFast.vertexCount(), "Vertex count mismatch at stride=" + stride);
+            assertEquals(resRef.indexCount(), resFast.indexCount(), "Index count mismatch at stride=" + stride);
+            assertEquals(resRef.opaqueIndexCount(), resFast.opaqueIndexCount(), "Opaque index count mismatch at stride=" + stride);
+            assertEquals(resRef.minWorldY(), resFast.minWorldY(), "minWorldY mismatch at stride=" + stride);
+            assertEquals(resRef.maxWorldY(), resFast.maxWorldY(), "maxWorldY mismatch at stride=" + stride);
+            assertArrayEquals(resRef.opaqueDirQuads(), resFast.opaqueDirQuads(), "opaqueDirQuads mismatch at stride=" + stride);
+            assertArrayEquals(resRef.waterDirQuads(), resFast.waterDirQuads(), "waterDirQuads mismatch at stride=" + stride);
+        }
+    }
+
+    @Test
+    void directionalBucketsAndCrossChunkMergingCollapseDistantTileToSingleQuadPerFace() {
+        CanonicalPalette blocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette biomes = new CanonicalPalette("minecraft:ocean");
+        int stone = blocks.getOrRegister("minecraft:stone");
+        int water = blocks.getOrRegister("minecraft:water");
+        int ocean = biomes.getOrRegister("minecraft:ocean");
+        int stoneVoxel = VoxelSection.pack(stone, ocean, 4, 0, false, false);
+        int waterVoxel = VoxelSection.pack(water, ocean, 15, 0, true, true);
+
+        // Uniform 4x4 ocean tile: stone slab at secY=2 (32..47) + ocean water at secY=3 (48..62, Y=63 air)
+        int[] oceanArr = new int[VoxelSection.VOLUME];
+        for (int ly = 0; ly <= 14; ly++) {
+            for (int lz = 0; lz < 16; lz++) {
+                for (int lx = 0; lx < 16; lx++) {
+                    oceanArr[VoxelSection.index(lx, ly, lz)] = waterVoxel;
+                }
+            }
+        }
+        VoxelSection oceanSec = VoxelSection.of(oceanArr);
+        VoxelSection stoneSec = VoxelSection.ofUniform(stoneVoxel);
+
+        VoxelChunkSnapshot[] chunks = new VoxelChunkSnapshot[16];
+        for (int i = 0; i < 16; i++) {
+            VoxelSection[] secs = new VoxelSection[8];
+            for (int s = 0; s < 8; s++) secs[s] = VoxelSection.EMPTY;
+            secs[6] = stoneSec;
+            secs[7] = oceanSec;
+            chunks[i] = new VoxelChunkSnapshot(i & 3, i >>> 2, -4, 8, blocks, biomes, secs);
+        }
+
+        CanonicalPalette uBlocks = new CanonicalPalette("minecraft:air");
+        CanonicalPalette uBiomes = new CanonicalPalette("minecraft:plains");
+        VoxelMipDownsampler.VolumeWithWaterDrops coarse =
+                VoxelGreedyMesher.buildCoarseTileVolume(chunks, uBlocks, uBiomes, 4);
+        assertNotNull(coarse);
+
+        VoxelChunkSnapshot[] edge = new VoxelChunkSnapshot[]{chunks[0], chunks[0], chunks[0], chunks[0]};
+        VoxelGreedyMesher.TileBorderMasks masks = VoxelGreedyMesher.buildBorderMasks(
+                edge, edge, edge, edge, coarse.volume().minWorldY(), coarse.volume().sizeY(), 4);
+
+        ColorResolver resolver = (blk, bio, flags, top) -> 0x4080C0;
+        ByteBuffer vPerChunk = ByteBuffer.allocateDirect(128 * 1024).order(ByteOrder.nativeOrder());
+        ByteBuffer vMerged = ByteBuffer.allocateDirect(128 * 1024).order(ByteOrder.nativeOrder());
+
+        VoxelGreedyMesher.MeshResult perChunk = VoxelGreedyMesher.buildTileMeshFromGrid(
+                coarse.volume(), coarse.waterTopDrops(), uBlocks, uBiomes, resolver, -64, masks, false, vPerChunk, null);
+        VoxelGreedyMesher.MeshResult crossMerged = VoxelGreedyMesher.buildTileMeshFromGrid(
+                coarse.volume(), coarse.waterTopDrops(), uBlocks, uBiomes, resolver, -64, masks, true, vMerged, null);
+
+        assertFalse(perChunk.overflowed());
+        assertFalse(crossMerged.overflowed());
+        // Per-chunk mode: 16 +Y stone, 16 -Y stone, 16 +Y water (all vertical seams culled)
+        assertArrayEquals(new int[]{16, 0, 0, 0, 0, 16}, perChunk.opaqueDirQuads());
+        assertArrayEquals(new int[]{16, 0, 0, 0, 0}, perChunk.waterDirQuads());
+        assertEquals(192, perChunk.vertexCount());
+
+        // Cross-chunk mode: 1 +Y stone, 1 -Y stone, 1 +Y water = 12 vertices total (16x triangle reduction!)
+        assertArrayEquals(new int[]{1, 0, 0, 0, 0, 1}, crossMerged.opaqueDirQuads());
+        assertArrayEquals(new int[]{1, 0, 0, 0, 0}, crossMerged.waterDirQuads());
+        assertEquals(12, crossMerged.vertexCount());
+        assertEquals(18, crossMerged.indexCount());
+        assertEquals(12, crossMerged.opaqueIndexCount());
+        assertEquals(32, crossMerged.minWorldY());
+        assertEquals(63, crossMerged.maxWorldY());
+
+        // Verify 12-byte vertex bit-packing of the merged 64x64 water top quad (vertices 8..11) at exact Y=63
+        vMerged.flip();
+        int maxX = 0;
+        int maxZ = 0;
+        for (int vi = 8; vi < 12; vi++) {
+            vMerged.position(vi * VoxelGreedyMesher.VERTEX_STRIDE_BYTES);
+            int posAttr = vMerged.getInt();
+            vMerged.getInt(); // rgba
+            int flags = vMerged.getInt();
+            int px = posAttr & 0x7F;
+            int pz = (posAttr >>> 7) & 0x7F;
+            int wy = ((posAttr >>> 14) & 0x3FF) + (-64);
+            int norm = (posAttr >>> 28) & 0x7;
+            assertEquals(63, wy, "Merged ocean surface vertex must decode to exact Y=63");
+            assertEquals(VoxelGreedyMesher.NORMAL_POS_Y, norm);
+            assertNotEquals(0, flags & (1 << 29), "Water vertex must set bit 29 isWater");
+            if (px > maxX) maxX = px;
+            if (pz > maxZ) maxZ = pz;
+        }
+        assertEquals(64, maxX, "Cross-chunk merged water quad must span full 64-block tile X width");
+        assertEquals(64, maxZ, "Cross-chunk merged water quad must span full 64-block tile Z width");
+    }
+
+    @Test
+    void linearSpaceMipmapPreservesGammaCorrectBrightnessAndCliffSlopesExposeRock() {
+        // 2x2 black-and-white checkerboard: naive sRGB average is 128, gamma-correct linear average is ~186!
+        byte[] checker2x2 = {
+                (byte) 255, (byte) 255, (byte) 255, (byte) 255,
+                0, 0, 0, (byte) 255,
+                0, 0, 0, (byte) 255,
+                (byte) 255, (byte) 255, (byte) 255, (byte) 255
+        };
+        byte[] mip1 = BlockTextureArray.downsampleMipLevelLinear(checker2x2, 2, 1);
+        assertEquals(4, mip1.length);
+        int r = mip1[0] & 0xFF;
+        assertTrue(r >= 180 && r <= 192, "Linear-light 50% checkerboard mip must be ~186 sRGB (not dark 128), got " + r);
+        assertEquals(255, mip1[3] & 0xFF);
+
+        // Verify steep mountain cliffs expose stone/sandstone while flat ground stays grass/sand
+        assertEquals("minecraft:grass_block",
+                NoiseColumnLodGenerator.classifySurface("minecraft:plains", 90, 63, false, 0.3f).topBlock());
+        assertEquals("minecraft:stone",
+                NoiseColumnLodGenerator.classifySurface("minecraft:plains", 90, 63, false, 2.0f).topBlock());
+        assertEquals("minecraft:sandstone",
+                NoiseColumnLodGenerator.classifySurface("minecraft:desert", 90, 63, false, 2.0f).topBlock());
+        assertEquals("minecraft:snow_block",
+                NoiseColumnLodGenerator.classifySurface("minecraft:windswept_hills", 145, 63, false, 0.4f).topBlock());
+    }
+}

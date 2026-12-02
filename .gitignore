@@ -1,0 +1,31 @@
+# Gradle
+.gradle/
+build/
+out/
+
+# Minecraft / NeoForge
+run/
+logs/
+saves/
+crash-reports/
+vovklod_cache/
+
+# IDEs
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.classpath
+.project
+.factorypath
+bin/
+
+# JVM / Native / OS
+hs_err_pid*.log
+replay_pid*.log
+*.hprof
+*.tmp
+.DS_Store
+Thumbs.db

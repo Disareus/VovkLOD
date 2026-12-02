@@ -1,0 +1,113 @@
+plugins {
+    id 'java'
+    id 'jacoco'
+    id 'net.neoforged.moddev' version "${moddev_version}"
+}
+
+version = mod_version
+group = mod_group_id
+
+base {
+    archivesName = mod_id
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+}
+
+def lwjglNatives = {
+    def os = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+    def arch = System.getProperty('os.arch').toLowerCase(Locale.ROOT)
+    if (os.contains('win')) {
+        return 'natives-windows'
+    }
+    if (os.contains('mac')) {
+        return (arch.contains('aarch64') || arch.contains('arm64')) ? 'natives-macos-arm64' : 'natives-macos'
+    }
+    return 'natives-linux'
+}()
+
+neoForge {
+    version = neo_version
+
+    mods {
+        "${mod_id}" {
+            sourceSet(sourceSets.main)
+        }
+    }
+
+    unitTest {
+        enable()
+        testedMod = mods."${mod_id}"
+    }
+
+    runs {
+        client {
+            client()
+        }
+    }
+}
+
+repositories {
+    mavenCentral()
+    maven {
+        name = 'Modrinth'
+        url = 'https://api.modrinth.com/maven'
+        content {
+            includeGroup 'maven.modrinth'
+        }
+    }
+}
+
+configurations {
+    mockitoAgent
+}
+
+dependencies {
+    compileOnly "maven.modrinth:sodium:${sodium_compile_version}"
+    runtimeOnly "maven.modrinth:sodium:${sodium_runtime_version}"
+    implementation "org.lz4:lz4-java:${lz4_version}"
+
+    testImplementation "org.junit.jupiter:junit-jupiter:${junit_version}"
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testImplementation "org.mockito:mockito-core:${mockito_version}"
+    mockitoAgent("org.mockito:mockito-core:${mockito_version}") {
+        transitive = false
+    }
+
+    testRuntimeOnly "org.lwjgl:lwjgl:${lwjgl_version}:${lwjglNatives}"
+    testRuntimeOnly "org.lwjgl:lwjgl-jemalloc:${lwjgl_version}:${lwjglNatives}"
+}
+
+processResources {
+    var replaceProperties = [
+            mod_version         : mod_version,
+            mod_id              : mod_id,
+            minecraft_version   : minecraft_version,
+            neo_version         : neo_version,
+            neo_min_version     : neo_min_version,
+            sodium_version_range: sodium_version_range
+    ]
+    inputs.properties replaceProperties
+    filesMatching(['META-INF/neoforge.mods.toml']) {
+        expand replaceProperties
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.compilerArgs.addAll(['-Xlint:all,-processing,-serial'])
+}
+
+tasks.named('test', Test) {
+    useJUnitPlatform()
+    jvmArgs "-javaagent:${configurations.mockitoAgent.singleFile.absolutePath}"
+}
+
+jacocoTestReport {
+    dependsOn test
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
