@@ -156,13 +156,13 @@ public final class TileVramCache implements AutoCloseable {
         GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vbo);
         GL15.glBufferData(GL15.GL_ARRAY_BUFFER, vertexData, GL15.GL_STATIC_DRAW);
 
-        GL30.glVertexAttribIPointer(0, 3, GL11.GL_UNSIGNED_SHORT, VoxelGreedyMesher.VERTEX_STRIDE_BYTES, 0L);
+        GL30.glVertexAttribIPointer(0, 3, GL11.GL_UNSIGNED_SHORT, VoxelGreedyMesher.QUAD_STRIDE_BYTES, 0L);
         GL20.glEnableVertexAttribArray(0);
-        GL30.glVertexAttribIPointer(1, 1, GL11.GL_UNSIGNED_SHORT, VoxelGreedyMesher.VERTEX_STRIDE_BYTES, 6L);
+        GL30.glVertexAttribIPointer(1, 1, GL11.GL_UNSIGNED_SHORT, VoxelGreedyMesher.QUAD_STRIDE_BYTES, 6L);
         GL20.glEnableVertexAttribArray(1);
-        GL20.glVertexAttribPointer(2, 4, GL11.GL_UNSIGNED_BYTE, true, VoxelGreedyMesher.VERTEX_STRIDE_BYTES, 8L);
+        GL20.glVertexAttribPointer(2, 4, GL11.GL_UNSIGNED_BYTE, true, VoxelGreedyMesher.QUAD_STRIDE_BYTES, 8L);
         GL20.glEnableVertexAttribArray(2);
-        GL30.glVertexAttribIPointer(3, 1, GL11.GL_UNSIGNED_INT, VoxelGreedyMesher.VERTEX_STRIDE_BYTES, 12L);
+        GL30.glVertexAttribIPointer(3, 1, GL11.GL_UNSIGNED_INT, VoxelGreedyMesher.QUAD_STRIDE_BYTES, 12L);
         GL20.glEnableVertexAttribArray(3);
 
         GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, ibo);

@@ -6,6 +6,7 @@ import com.disareus.vovklod.platform.iris.IrisCompatBridge;
 import com.disareus.vovklod.platform.sodium.ChunkRenderReadinessBridge;
 import com.disareus.vovklod.producer.DirtyChunkDebouncer;
 import com.disareus.vovklod.producer.LiveChunkSnapshotExtractor;
+import com.disareus.vovklod.producer.StartupLodPrewarmer;
 import com.disareus.vovklod.producer.TurboLodPreloader;
 import com.disareus.vovklod.render.LodTileMeshCoordinator;
 import com.disareus.vovklod.render.LodWorldRenderer;
@@ -18,6 +19,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.FogRenderer;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.material.FogType;
@@ -33,6 +35,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -80,12 +84,21 @@ public final class OverworldLodSession implements AutoCloseable {
     private volatile float cfgLodFogIntensity;
     private volatile float cfgIrisShaderBrightness;
     private volatile LodBlockQuality cfgLodBlockQuality;
+    private volatile int cfgMaxCacheSizeMb;
+    private volatile TurboPreloadMode cfgTurboPreloadMode;
+    private volatile int cfgTurboPreloadRadiusChunks;
+    private volatile int cfgTurboPreloadConcurrency;
+    private volatile int cfgTurboPreloadMaxServerMspt;
 
     private volatile LodBlockQuality lastAppliedQuality;
     private volatile TurboPreloadMode lastAppliedTurboMode;
     private volatile TurboPreloadMode runtimeTurboModeOverride;
     private boolean lastStride4CrossChunkAllowed;
-    private volatile boolean purging;
+    private final int startupCenterCx;
+    private final int startupCenterCz;
+    private final int startupRadiusChunks;
+    private final boolean colorLookupPrebuilt;
+    private final AtomicBoolean purging = new AtomicBoolean(false);
     private volatile boolean closed;
 
     private OverworldLodSession(Minecraft mc, ClientLevel overworldLevel, Path cacheRoot) {
@@ -98,67 +111,159 @@ public final class OverworldLodSession implements AutoCloseable {
                 key -> notifyOnce(mc, key));
         refreshConfigCache();
 
-        int workerCount = Math.max(2, Math.min(3, Runtime.getRuntime().availableProcessors() / 3));
+        // Reserve >= 4 hardware threads for Minecraft Server, Client Render, and Sodium so TPS stays locked at 20!
+        int spareCores = Math.max(2, Runtime.getRuntime().availableProcessors() - 4);
+        int workerCount = Math.max(2, Math.min(4, (spareCores + 1) / 2));
         AtomicInteger workerIdx = new AtomicInteger(1);
-        this.workerPool = Executors.newFixedThreadPool(workerCount, r -> {
-            Thread t = new Thread(r, "vovklod-worker-" + workerIdx.getAndIncrement());
-            t.setDaemon(true);
-            t.setPriority(Thread.MIN_PRIORITY);
-            return t;
-        });
+        ExecutorService createdWorkerPool = null;
+        LodRegionStore createdRegionStore = null;
+        DirectStagingPool createdStagingPool = null;
+        TurboLodPreloader createdTurbo = null;
+        try {
+            createdWorkerPool = Executors.newFixedThreadPool(workerCount, r -> {
+                Thread t = new Thread(r, "vovklod-worker-" + workerIdx.getAndIncrement());
+                t.setDaemon(true);
+                t.setPriority(Thread.MIN_PRIORITY);
+                return t;
+            });
 
-        CompletableFuture<Void> priorClose = PENDING_CLOSES.get(cacheRoot);
-        this.regionStore = new LodRegionStore(
-                cacheRoot,
-                VovklodConfig.CLIENT.maxCacheSizeMb.get(),
-                priorClose,
-                LOGGER::warn,
-                softCapMsg -> notifyRaw(mc, "vovklod.notice.quota_softcap",
-                        String.valueOf(VovklodConfig.CLIENT.maxCacheSizeMb.get())));
+            StartupLodPrewarmer.AdoptedSession adopted = StartupLodPrewarmer.adoptStore(cacheRoot);
+            if (adopted != null) {
+                createdRegionStore = adopted.store();
+                createdRegionStore.setSoftCapNoticeCallback(
+                        softCapMsg -> notifyRaw(mc, "vovklod.notice.quota_softcap",
+                                String.valueOf(this.cfgMaxCacheSizeMb)));
+                createdRegionStore.setMaxCacheSizeMb(this.cfgMaxCacheSizeMb);
+                this.colorLookup = adopted.colorLookup();
+                this.colorLookupPrebuilt = true;
+                this.startupCenterCx = adopted.centerChunkX();
+                this.startupCenterCz = adopted.centerChunkZ();
+                this.startupRadiusChunks = adopted.targetRadiusChunks();
+            } else {
+                CompletableFuture<Void> priorClose = PENDING_CLOSES.get(cacheRoot);
+                createdRegionStore = new LodRegionStore(
+                        cacheRoot,
+                        this.cfgMaxCacheSizeMb,
+                        priorClose,
+                        LOGGER::warn,
+                        softCapMsg -> notifyRaw(mc, "vovklod.notice.quota_softcap",
+                                String.valueOf(this.cfgMaxCacheSizeMb)));
+                this.colorLookup = new ClientColorLookup();
+                this.colorLookupPrebuilt = false;
+                this.startupCenterCx = 0;
+                this.startupCenterCz = 0;
+                this.startupRadiusChunks = Math.min(this.cfgLodRenderDistanceChunks, StartupLodPrewarmer.DEFAULT_BASE_RADIUS_CHUNKS);
+            }
 
-        // 12-byte vertices + shared static Quad IBO: 2 MB/slot holds 43,690 quads/tile at only ~8 MB total off-heap!
-        this.stagingPool = new DirectStagingPool(4, 2 * 1024 * 1024, 4 * 1024);
-        this.colorLookup = new ClientColorLookup();
-        this.readinessTracker = new ChunkReadinessTracker(
-                overworldLevel.getMinSection(),
-                overworldLevel.getSectionsCount(),
-                mc.options.getEffectiveRenderDistance(),
-                LOGGER::warn);
-        this.lastAppliedQuality = VovklodConfig.CLIENT.lodBlockQuality.get();
-        this.lastAppliedTurboMode = VovklodConfig.CLIENT.turboPreloadMode.get();
-        this.lastStride4CrossChunkAllowed =
-                (readinessTracker.maskedRdChunks() + 4) < lastAppliedQuality.stride4MinDistanceChunks();
-        this.coordinator = new LodTileMeshCoordinator(
-                regionStore::loadChunk,
-                stagingPool,
-                colorLookup,
-                workerPool,
-                VovklodConfig.CLIENT.lodBlockQuality::get,
-                readinessTracker::maskedRdChunks);
-        this.extractor = new LiveChunkSnapshotExtractor(workerPool, snapshot -> {
-            regionStore.putDirtyChunk(snapshot);
-            coordinator.markChunkDirty(snapshot.chunkX(), snapshot.chunkZ());
-        });
-        this.turboPreloader = new TurboLodPreloader(
-                regionStore,
-                extractor,
-                snapshot -> {
-                    regionStore.putDirtyChunk(snapshot);
-                    coordinator.markChunkDirty(snapshot.chunkX(), snapshot.chunkZ());
-                },
-                coordinator::markTileBatchDirty);
-        this.debouncer = new DirtyChunkDebouncer();
-        this.renderer = new LodWorldRenderer();
+            // 16-byte quads + zero per-tile IBO: 8x2 MB slots (~16 MB off-heap) for zero worker staging stalls!
+            createdStagingPool = new DirectStagingPool(8, 2 * 1024 * 1024, 4 * 1024);
+            this.workerPool = createdWorkerPool;
+            this.regionStore = createdRegionStore;
+            this.stagingPool = createdStagingPool;
+
+            this.readinessTracker = new ChunkReadinessTracker(
+                    overworldLevel.getMinSection(),
+                    overworldLevel.getSectionsCount(),
+                    mc.options.getEffectiveRenderDistance(),
+                    LOGGER::warn);
+            this.lastAppliedQuality = this.cfgLodBlockQuality;
+            this.lastAppliedTurboMode = this.cfgTurboPreloadMode;
+            this.lastStride4CrossChunkAllowed =
+                    (readinessTracker.maskedRdChunks() + 4) < lastAppliedQuality.stride4MinDistanceChunks();
+            this.coordinator = new LodTileMeshCoordinator(
+                    regionStore::loadChunk,
+                    stagingPool,
+                    colorLookup,
+                    workerPool,
+                    () -> this.cfgLodBlockQuality,
+                    readinessTracker::maskedRdChunks);
+            if (adopted != null && !adopted.prebuiltMeshes().isEmpty()) {
+                this.coordinator.ingestPrebuiltMeshes(adopted.prebuiltMeshes());
+            }
+            this.extractor = new LiveChunkSnapshotExtractor(workerPool, snapshot -> {
+                regionStore.putDirtyChunk(snapshot);
+                coordinator.markChunkDirty(snapshot.chunkX(), snapshot.chunkZ());
+            });
+            createdTurbo = new TurboLodPreloader(
+                    regionStore,
+                    extractor,
+                    snapshot -> {
+                        regionStore.putDirtyChunk(snapshot);
+                        coordinator.markChunkDirty(snapshot.chunkX(), snapshot.chunkZ());
+                    },
+                    coordinator::markTileBatchDirty);
+            if (adopted != null && adopted.sharedAnchors() != null && !adopted.sharedAnchors().isEmpty()) {
+                createdTurbo.seedSharedAnchors(adopted.sharedAnchors());
+                adopted.sharedAnchors().clear();
+            }
+            this.turboPreloader = createdTurbo;
+            this.debouncer = new DirtyChunkDebouncer();
+            this.renderer = new LodWorldRenderer();
+        } catch (Throwable t) {
+            if (createdTurbo != null) {
+                createdTurbo.close();
+            }
+            if (createdRegionStore != null) {
+                createdRegionStore.closeAsync();
+            }
+            if (createdWorkerPool != null) {
+                createdWorkerPool.shutdownNow();
+            }
+            if (createdStagingPool != null) {
+                createdStagingPool.close();
+            }
+            throw t;
+        }
     }
 
     private void initializeAfterConstruction(Minecraft mc, ClientLevel overworldLevel) {
         LocalPlayer player = mc.player;
-        int initCx = player != null ? player.chunkPosition().x : 0;
-        int initCz = player != null ? player.chunkPosition().z : 0;
+        int initCx = player != null ? player.chunkPosition().x : startupCenterCx;
+        int initCz = player != null ? player.chunkPosition().z : startupCenterCz;
         readinessTracker.recenter(initCx, initCz);
         ChunkRenderReadinessBridge.attach(readinessTracker);
-        colorLookup.rebuild(mc, overworldLevel, this::onColorsRebuilt);
+        if (!colorLookupPrebuilt) {
+            colorLookup.rebuild(mc, overworldLevel, this::onColorsRebuilt);
+        }
         seedLoadedChunks(mc, overworldLevel);
+        // Kick off immediate startup mesh building for any remaining tiles while pre-built meshes blast into VRAM on Frame 1!
+        coordinator.beginStartupBurst();
+        coordinator.scheduleStartupRing(initCx, initCz, startupRadiusChunks, overworldLevel.getMinBuildHeight());
+    }
+
+    /**
+     * Begins asynchronous direct-to-mesh horizon synthesis on {@code LevelEvent.Load(ServerLevel)} so a full 360°
+     * landscape is already meshed and ready for Frame-1 GPU blast the moment the player enters the world.
+     */
+    public static void beginStartupPrewarm(Minecraft mc, ServerLevel overworld) {
+        if (mc == null || overworld == null || overworld.dimension() != Level.OVERWORLD) {
+            return;
+        }
+        if (!VovklodConfig.CLIENT.enableRendering.get()
+                || !VovklodConfig.CLIENT.enableCapture.get()
+                || VovklodConfig.CLIENT.turboPreloadMode.get() == TurboPreloadMode.OFF) {
+            return;
+        }
+        int budgetMs = VovklodConfig.CLIENT.startupPreloadBudgetMs.get();
+        if (budgetMs <= 0) {
+            return;
+        }
+        Path root = overworld.getServer()
+                .getWorldPath(LevelResource.ROOT)
+                .normalize()
+                .resolve("vovklod_cache/overworld");
+        StartupLodPrewarmer.beginForOverworld(
+                mc,
+                overworld,
+                root,
+                VovklodConfig.CLIENT.maxCacheSizeMb.get(),
+                VovklodConfig.CLIENT.lodRenderDistanceChunks.get(),
+                VovklodConfig.CLIENT.turboPreloadRadiusChunks.get(),
+                mc.options.getEffectiveRenderDistance(),
+                VovklodConfig.CLIENT.lodBlockQuality.get(),
+                budgetMs,
+                PENDING_CLOSES.get(root),
+                LOGGER::warn);
     }
 
     public static OverworldLodSession active() {
@@ -199,6 +304,11 @@ public final class OverworldLodSession implements AutoCloseable {
         this.cfgLodFogIntensity = VovklodConfig.CLIENT.lodFogIntensity.get().floatValue();
         this.cfgIrisShaderBrightness = VovklodConfig.CLIENT.irisShaderBrightness.get().floatValue();
         this.cfgLodBlockQuality = VovklodConfig.CLIENT.lodBlockQuality.get();
+        this.cfgMaxCacheSizeMb = VovklodConfig.CLIENT.maxCacheSizeMb.get();
+        this.cfgTurboPreloadMode = VovklodConfig.CLIENT.turboPreloadMode.get();
+        this.cfgTurboPreloadRadiusChunks = VovklodConfig.CLIENT.turboPreloadRadiusChunks.get();
+        this.cfgTurboPreloadConcurrency = VovklodConfig.CLIENT.turboPreloadConcurrency.get();
+        this.cfgTurboPreloadMaxServerMspt = VovklodConfig.CLIENT.turboPreloadMaxServerMspt.get();
     }
 
     public static synchronized void openForOverworld(Minecraft mc, ClientLevel level) {
@@ -218,7 +328,12 @@ public final class OverworldLodSession implements AutoCloseable {
         }
         Path root = server.getWorldPath(LevelResource.ROOT).normalize().resolve("vovklod_cache/overworld");
         OverworldLodSession session = new OverworldLodSession(mc, level, root);
-        session.initializeAfterConstruction(mc, level);
+        try {
+            session.initializeAfterConstruction(mc, level);
+        } catch (Throwable t) {
+            session.shutdown(false);
+            throw t;
+        }
         activeSession = session;
     }
 
@@ -228,11 +343,33 @@ public final class OverworldLodSession implements AutoCloseable {
             activeSession = null;
             existing.shutdown(waitForFlush);
         }
+        if (waitForFlush) {
+            awaitPendingCloses();
+        }
+    }
+
+    /**
+     * Waits (with a bounded timeout) for any in-flight async region flushes started by earlier {@code closeActive(false)}
+     * calls so daemon write threads finish cleanly before process exit or server shutdown.
+     */
+    public static void awaitPendingCloses() {
+        for (CompletableFuture<Void> fut : PENDING_CLOSES.values()) {
+            if (fut != null && !fut.isDone()) {
+                try {
+                    fut.get(10L, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (Exception ex) {
+                    LOGGER.warn("Error awaiting pending VovKLod cache close: {}", ex.toString());
+                }
+            }
+        }
     }
 
     public static void onClientBlockUpdated(int chunkX, int chunkZ) {
         OverworldLodSession session = activeSession;
-        if (session != null && !session.closed) {
+        if (session != null && !session.closed && session.cfgEnableCapture && !session.purging.get()) {
             session.debouncer.markDirty(chunkX, chunkZ);
         }
     }
@@ -244,8 +381,16 @@ public final class OverworldLodSession implements AutoCloseable {
     }
 
     public void onChunkUnloaded(int cx, int cz) {
+        onChunkUnloaded(null, null, cx, cz);
+    }
+
+    public void onChunkUnloaded(ClientLevel level, LevelChunk unloadingChunk, int cx, int cz) {
         if (!closed) {
-            debouncer.onChunkUnloaded(cx, cz, extractor::markNeedsRecapture);
+            boolean wasDirty = debouncer.onChunkUnloaded(cx, cz, null);
+            if (wasDirty && level != null && unloadingChunk != null && isCaptureActive() && !purging.get()) {
+                // Capture dirty edits synchronously right before the chunk leaves ClientLevel
+                extractor.captureChunkNowSync(level, unloadingChunk);
+            }
             extractor.onChunkUnloaded(cx, cz);
         }
     }
@@ -255,7 +400,6 @@ public final class OverworldLodSession implements AutoCloseable {
         if (closed || level == null) {
             return;
         }
-        refreshConfigCache();
         boolean isOverworld = level.dimension() == Level.OVERWORLD;
         LocalPlayer player = mc.player;
         int camCx = player != null ? player.chunkPosition().x : 0;
@@ -269,14 +413,15 @@ public final class OverworldLodSession implements AutoCloseable {
                 ChunkRenderReadinessBridge.replayInto(readinessTracker);
             }
             // Seal the immediate 5x5 chunks around the player ONLY if Sodium has actually committed sections for them
-            // and the player is within build-height range (prevents punching holes when flying high or loading chunks)
+            // and the chunk isn't already fully sealed (0xFFFFFFFF)
             if (player == null || player.getY() <= level.getMaxBuildHeight() + 16.0) {
                 int nearRadius = Math.min(2, Math.max(0, vanillaRd - 1));
                 for (int dz = -nearRadius; dz <= nearRadius; dz++) {
                     for (int dx = -nearRadius; dx <= nearRadius; dx++) {
                         int cx = camCx + dx;
                         int cz = camCz + dz;
-                        if (readinessTracker.getChunkMask(cx, cz) != 0
+                        int mask = readinessTracker.getChunkMask(cx, cz);
+                        if (mask != 0 && mask != 0xFFFFFFFF
                                 && level.getChunkSource().getChunkNow(cx, cz) != null) {
                             readinessTracker.onChunkCommitted(cx, cz);
                         }
@@ -284,10 +429,16 @@ public final class OverworldLodSession implements AutoCloseable {
                 }
             }
             regionStore.updateActiveRadius(camCx, camCz, lodRd);
+            if (coordinator.isStartupBurstActive()) {
+                int burstCx = player != null ? camCx : startupCenterCx;
+                int burstCz = player != null ? camCz : startupCenterCz;
+                coordinator.scheduleStartupRing(burstCx, burstCz, startupRadiusChunks, level.getMinBuildHeight());
+            }
         }
 
-        if (!purging && guards.isCaptureAllowed(isOverworld, this.cfgEnableCapture)) {
-            debouncer.tickFlush(extractor::markNeedsRecapture, coordinator::markChunkDirty);
+        if (!purging.get() && guards.isCaptureAllowed(isOverworld, this.cfgEnableCapture)) {
+            // Do not pass coordinator::markChunkDirty here: extractor's onSnapshotReady marks the tile dirty AFTER recapture!
+            debouncer.tickFlush(extractor::markNeedsRecapture, null);
             extractor.drainOnClientTick(level, camCx, camCz, LiveChunkSnapshotExtractor.DEFAULT_TICK_BUDGET_NANOS);
             turboPreloader.tick(
                     mc.getSingleplayerServer(),
@@ -296,9 +447,9 @@ public final class OverworldLodSession implements AutoCloseable {
                     mc.options.getEffectiveRenderDistance(),
                     lodRd,
                     effectiveTurboMode(),
-                    VovklodConfig.CLIENT.turboPreloadRadiusChunks.get(),
-                    VovklodConfig.CLIENT.turboPreloadConcurrency.get(),
-                    VovklodConfig.CLIENT.turboPreloadMaxServerMspt.get());
+                    this.cfgTurboPreloadRadiusChunks,
+                    this.cfgTurboPreloadConcurrency,
+                    this.cfgTurboPreloadMaxServerMspt);
         }
 
         LodBlockQuality currentQuality = this.cfgLodBlockQuality;
@@ -338,20 +489,20 @@ public final class OverworldLodSession implements AutoCloseable {
         if (level == null) {
             return;
         }
-        boolean isOverworld = level.dimension() == Level.OVERWORLD;
         boolean allowIrisCompat = this.cfgEnableIrisCompat;
-        if (!guards.evaluateRenderingAllowed(
-                isOverworld,
-                this.cfgEnableRendering,
-                allowIrisCompat,
-                this::suspendRenderingOnClientThread)) {
-            return;
-        }
         boolean irisActive = allowIrisCompat && guards.isIrisShaderActive();
         if (!irisActive && stage != RenderLevelStageEvent.Stage.AFTER_CUTOUT_BLOCKS) {
             return;
         }
         if (irisActive && IrisCompatBridge.isRenderingShadowPass()) {
+            return;
+        }
+        boolean isOverworld = level.dimension() == Level.OVERWORLD;
+        if (!guards.evaluateRenderingAllowed(
+                isOverworld,
+                this.cfgEnableRendering,
+                allowIrisCompat,
+                this::suspendRenderingOnClientThread)) {
             return;
         }
         float detailStrength = this.cfgLodTextureDetail * this.cfgLodBlockQuality.textureDetailScale();
@@ -411,6 +562,7 @@ public final class OverworldLodSession implements AutoCloseable {
             return;
         }
         refreshConfigCache();
+        regionStore.setMaxCacheSizeMb(this.cfgMaxCacheSizeMb);
         LodBlockQuality currentQuality = this.cfgLodBlockQuality;
         boolean stride4CrossChunkAllowed =
                 (readinessTracker.maskedRdChunks() + 4) < currentQuality.stride4MinDistanceChunks();
@@ -425,11 +577,15 @@ public final class OverworldLodSession implements AutoCloseable {
         } else {
             lastStride4CrossChunkAllowed = stride4CrossChunkAllowed;
         }
-        TurboPreloadMode cfgMode = VovklodConfig.CLIENT.turboPreloadMode.get();
-        this.runtimeTurboModeOverride = null;
+        TurboPreloadMode cfgMode = this.cfgTurboPreloadMode;
+        // Preserve /lod turbo runtime override unless the user explicitly changed turboPreloadMode in config
         if (cfgMode != lastAppliedTurboMode) {
             lastAppliedTurboMode = cfgMode;
+            this.runtimeTurboModeOverride = null;
             turboPreloader.reset();
+        }
+        if (!this.cfgEnableCapture) {
+            debouncer.clear();
         }
         boolean isOverworld = mc.level != null && mc.level.dimension() == Level.OVERWORLD;
         guards.evaluateRenderingAllowed(
@@ -452,20 +608,24 @@ public final class OverworldLodSession implements AutoCloseable {
 
     public TurboPreloadMode effectiveTurboMode() {
         TurboPreloadMode override = this.runtimeTurboModeOverride;
-        return override != null ? override : VovklodConfig.CLIENT.turboPreloadMode.get();
+        return override != null ? override : this.cfgTurboPreloadMode;
     }
 
     public CompletableFuture<Void> purgeCacheAndReseed(Minecraft mc) {
-        if (closed) {
+        if (closed || !purging.compareAndSet(false, true)) {
             return CompletableFuture.completedFuture(null);
         }
-        purging = true;
+        debouncer.clear();
         turboPreloader.reset();
         coordinator.invalidateAllGpuTiles();
         extractor.resetTracking();
-        mc.execute(renderer::clearGpuResources);
+        mc.execute(() -> {
+            if (!closed) {
+                renderer.clearGpuResources();
+            }
+        });
         return regionStore.purgeAll().whenComplete((ignored, err) -> mc.execute(() -> {
-            purging = false;
+            purging.set(false);
             if (!closed && mc.level != null && mc.level.dimension() == Level.OVERWORLD) {
                 coordinator.invalidateAllGpuTiles();
                 turboPreloader.reset();
@@ -504,7 +664,7 @@ public final class OverworldLodSession implements AutoCloseable {
     private boolean isCaptureActive() {
         Minecraft mc = Minecraft.getInstance();
         boolean isOverworld = mc.level != null && mc.level.dimension() == Level.OVERWORLD;
-        return guards.isCaptureAllowed(isOverworld, VovklodConfig.CLIENT.enableCapture.get());
+        return guards.isCaptureAllowed(isOverworld, this.cfgEnableCapture);
     }
 
     private void onColorsRebuilt() {
@@ -547,12 +707,12 @@ public final class OverworldLodSession implements AutoCloseable {
         }
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc.level;
-        if (level != null && level.dimension() == Level.OVERWORLD) {
-            // Snapshot pending debounced edits synchronously before ClientLevel unloads
+        if (level != null && level.dimension() == Level.OVERWORLD && this.cfgEnableCapture && !purging.get()) {
+            // Synchronously snapshot pending debounced player edits BEFORE marking extractor/store closed!
             debouncer.flushAllSync(extractor::markNeedsRecapture);
-            int camCx = mc.player != null ? mc.player.chunkPosition().x : 0;
-            int camCz = mc.player != null ? mc.player.chunkPosition().z : 0;
-            extractor.drainOnClientTick(level, camCx, camCz, Long.MAX_VALUE / 4L);
+            extractor.drainPendingSync(level);
+        } else {
+            debouncer.clear();
         }
 
         closed = true;
@@ -566,11 +726,28 @@ public final class OverworldLodSession implements AutoCloseable {
         PENDING_CLOSES.put(cacheRoot, closeFut);
         closeFut.whenComplete((ignored, err) -> {
             workerPool.shutdown();
+            try {
+                if (!workerPool.awaitTermination(3L, TimeUnit.SECONDS)) {
+                    workerPool.shutdownNow();
+                    workerPool.awaitTermination(1L, TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException ie) {
+                workerPool.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+            // Final drain AFTER all workers have exited so zero off-heap DirectStagingPool slots can leak!
+            coordinator.drainPendingUploadsOnShutdown();
             stagingPool.close();
             PENDING_CLOSES.remove(cacheRoot, closeFut);
         });
         if (waitForFlush) {
-            closeFut.join();
+            try {
+                closeFut.get(10L, TimeUnit.SECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ex) {
+                LOGGER.warn("Error awaiting VovKLod cache flush on shutdown: {}", ex.toString());
+            }
         }
     }
 

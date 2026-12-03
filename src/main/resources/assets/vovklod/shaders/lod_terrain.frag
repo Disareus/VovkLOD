@@ -9,15 +9,17 @@ in vec3 v_RelPos;
 #if !VOVKLOD_PASS_WATER
 in float v_ShadeAo;
 flat in float v_PlaneCoord;
-flat in vec2 v_OpaqueFlags; // x = isGrassSide, y = noiseAmp
+flat in vec3 v_OpaqueFlags; // x = isGrassSide, y = noiseAmp, z = isFoliage
 flat in int v_AxisGroup;    // 0 = Y, 1 = Z, 2 = X
 flat in vec4 v_TexAvg;
 flat in vec3 v_FarBase;
+flat in float v_SunCatch;
 #if VOVKLOD_IRIS
 flat in float v_DirectSunFactor;
 #endif
 #else
 flat in float v_DepthFactor;
+flat in vec3 v_WaterBaseNormal;
 #endif
 flat in vec3 v_Color;
 flat in vec3 v_QuadLight;
@@ -32,12 +34,12 @@ uniform vec2 u_InvViewportSize;
 uniform vec3 u_IrisSunColor; // sunColor * 1.12
 #endif
 uniform vec3 u_SkyLightTint;
+uniform vec3 u_SunDir;
 uniform vec4 u_FogColor;
 uniform vec4 u_FogParams;    // x = fogStart, y = invFogRange, z = aerialStart, w = aerialEnd
 uniform vec4 u_RenderParams; // x = detailScale, y = gradScale, z = stormDesat, w = weatherMistScale
 uniform int u_DebugOverlay;
 #if VOVKLOD_PASS_WATER
-uniform vec3 u_SunDir;
 uniform float u_TimeSec;
 uniform vec4 u_WaterParams;  // x = weatherDim, y = specScale, z = sunGlowScale, w = sunsetFactor
 #endif
@@ -66,7 +68,7 @@ vec3 acesToneMap(vec3 x) {
 
 void main() {
     // Hardware Early-Z / Hi-Z handles both vanilla occlusion (via depth reprojection) and LOD self-occlusion with zero discard!
-    // Compute screen-space derivatives in uniform control flow for mipmapped textureGrad sampling
+    // Compute screen-space derivatives in uniform control flow for sharp pixel-art AA + mipmapped textureGrad sampling
     vec2 dUdx = dFdx(v_FaceUv);
     vec2 dUdy = dFdy(v_FaceUv);
 
@@ -89,7 +91,9 @@ void main() {
 #if VOVKLOD_PASS_WATER
     vec3 viewDir = -v_RelPos * invDist;
     float depthFactor = v_DepthFactor;
-    vec3 waterNormal = vec3(0.0, 1.0, 0.0);
+    vec3 baseWaterN = v_WaterBaseNormal;
+    bool isHorizWater = abs(baseWaterN.y) > 0.5;
+    vec3 waterNormal = baseWaterN;
     vec3 waterBase;
 
     if (eyeDist < 420.0) {
@@ -103,9 +107,14 @@ void main() {
 
         float lumA = dot(texA, vec3(0.299, 0.587, 0.114));
         float lumB = dot(texB, vec3(0.299, 0.587, 0.114));
-        float nx = (lumA - lumB) * 0.36 * rippleFade;
-        float nz = ((texA.g - texB.b) * 0.52 + (lumA - 0.5) * 0.22) * rippleFade;
-        waterNormal = normalize(vec3(nx, 1.0, nz));
+        float n1 = (lumA - lumB) * 0.36 * rippleFade;
+        float n2 = ((texA.g - texB.b) * 0.52 + (lumA - 0.5) * 0.22) * rippleFade;
+        if (isHorizWater) {
+            waterNormal = normalize(vec3(n1, baseWaterN.y, n2));
+        } else {
+            vec3 tang = (abs(baseWaterN.x) > 0.5) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+            waterNormal = normalize(baseWaterN + tang * (n1 * 0.55) + vec3(0.0, n2 * 0.55, 0.0));
+        }
 
         vec3 shallowTint = v_Color * mix(vec3(1.02), waterTex * 1.12, rippleFade);
         vec3 deepTint = v_Color * vec3(0.42, 0.56, 0.78) * mix(vec3(1.0), waterTex, 0.55 * rippleFade);
@@ -115,7 +124,11 @@ void main() {
         float farShimmer = (1.0 - smoothstep(420.0, 1400.0, eyeDist)) * 0.045;
         float wPhaseA = v_FaceUv.x * 0.18 + v_FaceUv.y * 0.11 + u_TimeSec * 0.9;
         float wPhaseB = v_FaceUv.x * 0.13 - v_FaceUv.y * 0.16 - u_TimeSec * 0.7;
-        waterNormal = normalize(vec3(sin(wPhaseA) * farShimmer, 1.0, cos(wPhaseB) * farShimmer));
+        if (isHorizWater) {
+            waterNormal = normalize(vec3(sin(wPhaseA) * farShimmer, baseWaterN.y, cos(wPhaseB) * farShimmer));
+        } else {
+            waterNormal = baseWaterN;
+        }
         vec3 shallowTint = v_Color * 1.02;
         vec3 deepTint = v_Color * vec3(0.42, 0.56, 0.78);
         waterBase = mix(shallowTint, deepTint, depthFactor);
@@ -166,12 +179,28 @@ void main() {
 
 #else
     float detailScale = u_RenderParams.x;
-    if (eyeDist < 520.0 && detailScale > 0.02) {
-        // Razor-sharp 16x anisotropic block textures out to 520m with minimal anti-shimmer mip bias
-        float distMipBoost = 1.0 + smoothstep(160.0, 480.0, eyeDist) * 0.25;
+    if (eyeDist < 640.0 && detailScale > 0.02) {
+        // Native Minecraft / Voxy sharp pixel-art AA texel filter:
+        // ONLY snaps texels when magnifying / near-1:1 (fw < 1.0 texel/px) and smoothly disables before fw == 1.0
+        // so distant mipmapped slopes get 100% pure 16x AF linear-space mipmaps with ZERO discontinuities or stipple!
+        vec2 sampleUv = v_FaceUv;
+        float sharpMag = 0.0;
+        if (eyeDist < 240.0) {
+            // Half-texel shifted sharp bilinear pixel-art AA (paired with GL_LINEAR mag filter in BlockTextureArray):
+            // flattens UV interiors onto exact texel centers (i + 0.5) and anti-aliases cleanly across boundaries!
+            vec2 p = v_FaceUv * 16.0 + 0.5;
+            vec2 fw = max(abs(dUdx) + abs(dUdy), vec2(1e-4)) * 16.0;
+            vec2 f = fract(p);
+            vec2 sharpOffset = clamp((f - 0.5) / fw + 0.5, 0.0, 1.0);
+            vec2 magWeight = 1.0 - smoothstep(0.55, 0.98, fw);
+            sampleUv = (floor(p) + mix(f, sharpOffset, magWeight) - 0.5) * (1.0 / 16.0);
+            sharpMag = min(magWeight.x, magWeight.y);
+        }
+
+        float distMipBoost = 1.0 + smoothstep(220.0, 600.0, eyeDist) * 0.22;
         float gradMult = u_RenderParams.y * distMipBoost;
-        vec4 texFull = textureGrad(u_BlockTexArray, vec3(v_FaceUv, float(v_TexLayer)), dUdx * gradMult, dUdy * gradMult);
-        float blendOut = smoothstep(360.0, 520.0, eyeDist);
+        vec4 texFull = textureGrad(u_BlockTexArray, vec3(sampleUv, float(v_TexLayer)), dUdx * gradMult, dUdy * gradMult);
+        float blendOut = smoothstep(460.0, 640.0, eyeDist);
         vec4 texSample = (blendOut > 0.001 || detailScale < 1.0)
                 ? mix(v_TexAvg, texFull, min(detailScale, 1.0) * (1.0 - blendOut))
                 : texFull;
@@ -180,9 +209,13 @@ void main() {
                 ? (texSample.rgb * mix(vec3(1.0), v_Color, texSample.a))
                 : (texSample.rgb * v_Color);
 
-        // Subtle near/mid per-block micro-contrast (fades cleanly into distant macro-relief)
-        if (eyeDist < 220.0) {
-            float blockFade = 1.0 - smoothstep(64.0, 220.0, eyeDist);
+        // Zero-fetch screen-space micro-relief catchlight (wide 28m margin past blockFade==0 so dFdx/dFdy never crosses active quads!)
+        if (eyeDist < 240.0) {
+            float blockFade = 1.0 - smoothstep(64.0, 212.0, eyeDist);
+            float texLum = dot(texFull.rgb, vec3(0.299, 0.587, 0.114));
+            float microBevel = clamp((dFdx(texLum) - dFdy(texLum)) * 0.28, -0.045, 0.045);
+            albedo *= 1.0 + microBevel * v_SunCatch * blockFade * sharpMag;
+
             vec3 samplePos;
             if (v_AxisGroup == 0) {
                 samplePos = vec3(v_FaceUv.x, v_PlaneCoord, v_FaceUv.y);
@@ -195,6 +228,14 @@ void main() {
             albedo *= 1.0 + (blockNoise - 0.5) * v_OpaqueFlags.y * blockFade;
         }
 
+        // Translucent sunlit leaf-canopy backlighting for foliage blocks (native Fancy-forest feel!)
+        if (v_OpaqueFlags.z > 0.5) {
+            float b = max(dot(v_RelPos * invDist, u_SunDir), 0.0);
+            float backSun = b * b * b;
+            float canopyGlow = backSun * v_SunCatch * 0.14 * (1.0 - smoothstep(180.0, 560.0, eyeDist));
+            albedo *= 1.0 + vec3(1.15, 1.08, 0.72) * canopyGlow;
+        }
+
 #if VOVKLOD_IRIS
         vec3 shadowAmbient = mix(vec3(0.84, 0.89, 0.98), clamp(irisSkySmooth * 0.65 + vec3(0.38), 0.45, 1.05), 0.30);
         vec3 shaderLight = mix(shadowAmbient * 0.86, u_IrisSunColor, v_DirectSunFactor);
@@ -204,8 +245,8 @@ void main() {
         lit = albedo * v_ShadeAo * v_QuadLight;
 #endif
     } else {
-        // Ultra-fast far-terrain path: ZERO block texture fetches past 520m, with cheap 4-block procedural rock/foliage grain!
-        float farFade = (1.0 - smoothstep(520.0, 1800.0, eyeDist)) * min(detailScale, 1.0);
+        // Ultra-fast far-terrain path: ZERO block texture fetches past 640m, with cheap 4-block procedural rock/foliage grain!
+        float farFade = (1.0 - smoothstep(640.0, 1800.0, eyeDist)) * min(detailScale, 1.0);
         float farGrain = 1.0 + (hash21(floor(v_FaceUv * 0.25)) - 0.5) * (v_OpaqueFlags.y * 1.15 * farFade);
 #if VOVKLOD_IRIS
         vec3 shadowAmbient = mix(vec3(0.84, 0.89, 0.98), clamp(irisSkySmooth * 0.65 + vec3(0.38), 0.45, 1.05), 0.30);

@@ -12,11 +12,13 @@
   "vovklod.config.turboPreloadRadiusChunks": "Радіус Turbo LOD передзавантаження (чанки)",
   "vovklod.config.turboPreloadConcurrency": "Паралелізм Turbo LOD передзавантаження",
   "vovklod.config.turboPreloadMaxServerMspt": "Макс. MSPT сервера для Turbo LOD",
+  "vovklod.config.startupPreloadBudgetMs": "Бюджет генерації LOD при вході в світ (мс)",
   "vovklod.hud.stats": "VovKLod: тайли=%s/%s | vram=%sМБ | staging=%sМБ | маска=%s | turbo=%s (+%s)",
   "vovklod.command.debug.overlay": "Налагоджувальне накладання VovKLod: %s",
   "vovklod.command.debug.stats": "Статистика VovKLod — Тайли: %s/%s | VRAM: %s МБ | Staging: %s МБ | Виклики: %s | Маска: %s | Втрачено: %s | Turbo: %s зген. (%s в роботі)",
   "vovklod.command.turbo.set": "Режим Turbo передзавантаження VovKLod встановлено: %s",
   "vovklod.command.purge.started": "Очищення кешу VovKLod для поточного сеансу Верхнього світу...",
   "vovklod.command.purge.completed": "Кеш VovKLod очищено; активні чанки повторно поставлено в чергу.",
-  "vovklod.command.purge.unavailable": "Сеанс VovKLod неактивний; очищення кешу пропущено."
+  "vovklod.command.purge.unavailable": "Сеанс VovKLod неактивний; очищення кешу пропущено.",
+  "vovklod.command.session.unavailable": "Сеанс VovKLod неактивний (потрібен одиночний Верхній світ)."
 }

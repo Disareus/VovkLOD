@@ -4,41 +4,44 @@ import com.disareus.vovklod.core.downsample.VoxelMipDownsampler;
 import com.disareus.vovklod.core.model.CanonicalPalette;
 import com.disareus.vovklod.core.model.VoxelChunkSnapshot;
 import com.disareus.vovklod.core.model.VoxelSection;
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Objects;
 
 /**
- * Pure-Java 6-face 3D Binary Greedy Mesher emitting ultra-compact 12-byte OpenGL vertices partitioned into
- * 6 contiguous directional buckets for CPU half-space backface culling, with 3D smooth AO and two-pass water.
+ * Pure-Java 6-face 3D Binary Greedy Mesher emitting ultra-compact 16-byte {@code uvec4} quad descriptors
+ * (4 bytes/vertex — 3x smaller than 12B vertices and zero index buffer reads via programmable quad pulling!)
+ * partitioned into 6 contiguous directional buckets for CPU half-space backface culling, with 3D smooth AO,
+ * exact 14/16 sub-block water height, foliage shading flags, conservative horizon height, and two-pass water.
  */
 public final class VoxelGreedyMesher {
     public static final int TILE_CHUNK_SIDE = VoxelMipDownsampler.TILE_CHUNK_SIDE; // 4
     public static final int TILE_BLOCK_SIDE = VoxelMipDownsampler.TILE_BLOCK_SIDE; // 64
-    public static final int VERTEX_STRIDE_BYTES = 12;
+    public static final int QUAD_STRIDE_BYTES = 16; // 1 x uvec4 (128 bits) per full 4-vertex greedy quad!
 
     public static final int DIR_BUCKET_COUNT = 6;
     public static final int WATER_BUCKET_COUNT = 5;
-    // Directional bucket order in opaque VBO: +Y, +Z, +X, -Z, -X, -Y (-Y last so visible buckets coalesce cleanly!)
+    // Directional bucket order in opaque buffer: +Y, +Z, +X, -Z, -X, -Y (-Y last so visible buckets coalesce cleanly!)
     public static final int BUCKET_POS_Y = 0;
     public static final int BUCKET_POS_Z = 1;
     public static final int BUCKET_POS_X = 2;
     public static final int BUCKET_NEG_Z = 3;
     public static final int BUCKET_NEG_X = 4;
     public static final int BUCKET_NEG_Y = 5;
-    // Directional bucket order in water VBO: +Y, +Z, -Z, +X, -X
+    // Directional bucket order in water buffer: +Y, +Z, -Z, +X, -X
     public static final int WATER_BUCKET_POS_Y = 0;
     public static final int WATER_BUCKET_POS_Z = 1;
     public static final int WATER_BUCKET_NEG_Z = 2;
     public static final int WATER_BUCKET_POS_X = 3;
     public static final int WATER_BUCKET_NEG_X = 4;
 
-    public static final int FLAG_SKIRT = 0x01;
+    public static final int FLAG_FOLIAGE = 0x01;
     public static final int FLAG_SKY_EXPOSED = 0x02;
     public static final int FLAG_WATER = ColorResolver.FLAG_WATER; // 0x04
     public static final int FLAG_GRASS_SIDE = 0x08;
+    public static final int WATER_SUBBLOCK_DROP_16THS = 2; // Vanilla water sits at 14/16 (0.875) block height!
 
     public static final int NORMAL_POS_Y = ColorResolver.NORMAL_POS_Y; // 0
     public static final int NORMAL_NEG_Y = ColorResolver.NORMAL_NEG_Y; // 1
@@ -47,11 +50,8 @@ public final class VoxelGreedyMesher {
     public static final int NORMAL_POS_X = ColorResolver.NORMAL_POS_X; // 4
     public static final int NORMAL_NEG_X = ColorResolver.NORMAL_NEG_X; // 5
 
-    // Rich Sodium/Voxy-calibrated 3D smooth AO curve for crisp cliff, canopy, and overhang depth at zero extra cost
-    private static final int[] AO_BYTE_CURVE = {255, 212, 170, 132};
     private static final int[] EMPTY_OPAQUE_BUCKETS = new int[DIR_BUCKET_COUNT];
     private static final int[] EMPTY_WATER_BUCKETS = new int[WATER_BUCKET_COUNT];
-    private static final boolean IS_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
 
     private static final ThreadLocal<MesherScratch> THREAD_SCRATCH = ThreadLocal.withInitial(MesherScratch::new);
 
@@ -62,17 +62,35 @@ public final class VoxelGreedyMesher {
             boolean overflowed,
             int minWorldY,
             int maxWorldY,
+            int solidHorizonY,
             int[] opaqueDirQuads,
             int[] waterDirQuads) {
         public MeshResult(int vertexCount, int indexCount, int opaqueIndexCount, boolean overflowed) {
             this(vertexCount, indexCount, opaqueIndexCount, overflowed,
-                    Integer.MIN_VALUE, Integer.MAX_VALUE, EMPTY_OPAQUE_BUCKETS, EMPTY_WATER_BUCKETS);
+                    Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, EMPTY_OPAQUE_BUCKETS, EMPTY_WATER_BUCKETS);
         }
 
         public MeshResult(
                 int vertexCount, int indexCount, int opaqueIndexCount, boolean overflowed, int minWorldY, int maxWorldY) {
             this(vertexCount, indexCount, opaqueIndexCount, overflowed,
-                    minWorldY, maxWorldY, EMPTY_OPAQUE_BUCKETS, EMPTY_WATER_BUCKETS);
+                    minWorldY, maxWorldY, Integer.MIN_VALUE, EMPTY_OPAQUE_BUCKETS, EMPTY_WATER_BUCKETS);
+        }
+
+        public MeshResult(
+                int vertexCount,
+                int indexCount,
+                int opaqueIndexCount,
+                boolean overflowed,
+                int minWorldY,
+                int maxWorldY,
+                int[] opaqueDirQuads,
+                int[] waterDirQuads) {
+            this(vertexCount, indexCount, opaqueIndexCount, overflowed,
+                    minWorldY, maxWorldY, Integer.MIN_VALUE, opaqueDirQuads, waterDirQuads);
+        }
+
+        public int quadCount() {
+            return vertexCount >>> 2;
         }
     }
 
@@ -101,6 +119,13 @@ public final class VoxelGreedyMesher {
     }
 
     private VoxelGreedyMesher() {
+    }
+
+    /**
+     * Releases thread-local mesher scratch buffers for the current thread (call in worker thread {@code finally} blocks).
+     */
+    public static void clearThreadScratch() {
+        THREAD_SCRATCH.remove();
     }
 
     /**
@@ -173,8 +198,12 @@ public final class VoxelGreedyMesher {
         int planeStride = TILE_BLOCK_SIDE * TILE_BLOCK_SIDE;
         int[] volume = new int[planeStride * sizeY];
 
+        int[] secTmp = THREAD_SCRATCH.get().secUnpack1x;
+
         CanonicalPalette lastBlockPalette = null;
         CanonicalPalette lastBiomePalette = null;
+        int cachedBlockSize = -1;
+        int cachedBiomeSize = -1;
         int[] cachedBlockMap = null;
         int[] cachedBiomeMap = null;
         boolean cachedBlockIdentity = false;
@@ -188,19 +217,32 @@ public final class VoxelGreedyMesher {
                 }
                 CanonicalPalette chunkBlocks = chunk.blockPalette();
                 CanonicalPalette chunkBiomes = chunk.biomePalette();
-                if (chunkBlocks != lastBlockPalette) {
-                    cachedBlockMap = buildPaletteMap(chunkBlocks, unifiedBlockPalette);
-                    cachedBlockIdentity = isIdentityMap(cachedBlockMap);
-                    lastBlockPalette = chunkBlocks;
+                int[] blockMap;
+                int[] biomeMap;
+                boolean identity;
+                if (chunkBlocks == unifiedBlockPalette && chunkBiomes == unifiedBiomePalette) {
+                    blockMap = null;
+                    biomeMap = null;
+                    identity = true;
+                } else {
+                    int blockSize = chunkBlocks.size();
+                    if (chunkBlocks != lastBlockPalette || cachedBlockSize != blockSize) {
+                        cachedBlockMap = buildPaletteMap(chunkBlocks, unifiedBlockPalette);
+                        cachedBlockIdentity = isIdentityMap(cachedBlockMap);
+                        lastBlockPalette = chunkBlocks;
+                        cachedBlockSize = blockSize;
+                    }
+                    int biomeSize = chunkBiomes.size();
+                    if (chunkBiomes != lastBiomePalette || cachedBiomeSize != biomeSize) {
+                        cachedBiomeMap = buildPaletteMap(chunkBiomes, unifiedBiomePalette);
+                        cachedBiomeIdentity = isIdentityMap(cachedBiomeMap);
+                        lastBiomePalette = chunkBiomes;
+                        cachedBiomeSize = biomeSize;
+                    }
+                    blockMap = cachedBlockMap;
+                    biomeMap = cachedBiomeMap;
+                    identity = cachedBlockIdentity && cachedBiomeIdentity;
                 }
-                if (chunkBiomes != lastBiomePalette) {
-                    cachedBiomeMap = buildPaletteMap(chunkBiomes, unifiedBiomePalette);
-                    cachedBiomeIdentity = isIdentityMap(cachedBiomeMap);
-                    lastBiomePalette = chunkBiomes;
-                }
-                int[] blockMap = cachedBlockMap;
-                int[] biomeMap = cachedBiomeMap;
-                boolean identity = cachedBlockIdentity && cachedBiomeIdentity;
 
                 int baseX = lcx * VoxelSection.SIDE;
                 int baseZ = lcz * VoxelSection.SIDE;
@@ -213,7 +255,7 @@ public final class VoxelGreedyMesher {
                     int baseY = (sy - minActiveSecY) * VoxelSection.SIDE;
                     if (sec.isUniform()) {
                         int rawUniform = sec.uniformValue();
-                        int remapped = identity ? rawUniform : remapVoxel(rawUniform, blockMap, biomeMap);
+                        int remapped = identity ? rawUniform : VoxelSection.remapSingleVoxel(rawUniform, blockMap, biomeMap);
                         if (remapped == 0) {
                             continue;
                         }
@@ -227,7 +269,6 @@ public final class VoxelGreedyMesher {
                     } else if (identity) {
                         sec.copyRowsTo(volume, baseY, baseZ, baseX, TILE_BLOCK_SIDE, planeStride);
                     } else {
-                        int[] secTmp = THREAD_SCRATCH.get().secUnpack1x;
                         sec.unpackRemappedInto(secTmp, blockMap, biomeMap, false);
                         for (int ly = 0; ly < VoxelSection.SIDE; ly++) {
                             int srcY = ly << 8;
@@ -308,6 +349,8 @@ public final class VoxelGreedyMesher {
 
         CanonicalPalette lastBlockPalette = null;
         CanonicalPalette lastBiomePalette = null;
+        int cachedBlockSize = -1;
+        int cachedBiomeSize = -1;
         int[] cachedBlockMap = null;
         int[] cachedBiomeMap = null;
         boolean cachedBlockIdentity = false;
@@ -321,19 +364,32 @@ public final class VoxelGreedyMesher {
                 }
                 CanonicalPalette chunkBlocks = chunk.blockPalette();
                 CanonicalPalette chunkBiomes = chunk.biomePalette();
-                if (chunkBlocks != lastBlockPalette) {
-                    cachedBlockMap = buildPaletteMap(chunkBlocks, unifiedBlockPalette);
-                    cachedBlockIdentity = isIdentityMap(cachedBlockMap);
-                    lastBlockPalette = chunkBlocks;
+                int[] blockMap;
+                int[] biomeMap;
+                boolean identity;
+                if (chunkBlocks == unifiedBlockPalette && chunkBiomes == unifiedBiomePalette) {
+                    blockMap = null;
+                    biomeMap = null;
+                    identity = true;
+                } else {
+                    int blockSize = chunkBlocks.size();
+                    if (chunkBlocks != lastBlockPalette || cachedBlockSize != blockSize) {
+                        cachedBlockMap = buildPaletteMap(chunkBlocks, unifiedBlockPalette);
+                        cachedBlockIdentity = isIdentityMap(cachedBlockMap);
+                        lastBlockPalette = chunkBlocks;
+                        cachedBlockSize = blockSize;
+                    }
+                    int biomeSize = chunkBiomes.size();
+                    if (chunkBiomes != lastBiomePalette || cachedBiomeSize != biomeSize) {
+                        cachedBiomeMap = buildPaletteMap(chunkBiomes, unifiedBiomePalette);
+                        cachedBiomeIdentity = isIdentityMap(cachedBiomeMap);
+                        lastBiomePalette = chunkBiomes;
+                        cachedBiomeSize = biomeSize;
+                    }
+                    blockMap = cachedBlockMap;
+                    biomeMap = cachedBiomeMap;
+                    identity = cachedBlockIdentity && cachedBiomeIdentity;
                 }
-                if (chunkBiomes != lastBiomePalette) {
-                    cachedBiomeMap = buildPaletteMap(chunkBiomes, unifiedBiomePalette);
-                    cachedBiomeIdentity = isIdentityMap(cachedBiomeMap);
-                    lastBiomePalette = chunkBiomes;
-                }
-                int[] blockMap = cachedBlockMap;
-                int[] biomeMap = cachedBiomeMap;
-                boolean identity = cachedBlockIdentity && cachedBiomeIdentity;
 
                 int baseX = lcx * secCoarseSide;
                 int baseZ = lcz * secCoarseSide;
@@ -346,7 +402,7 @@ public final class VoxelGreedyMesher {
                     int baseY = (sy - minActiveSecY) * secCoarseSide;
                     if (sec.isUniform()) {
                         int rawUniform = sec.uniformValue();
-                        int remapped = identity ? rawUniform : remapVoxel(rawUniform, blockMap, biomeMap);
+                        int remapped = identity ? rawUniform : VoxelSection.remapSingleVoxel(rawUniform, blockMap, biomeMap);
                         if (remapped == 0) {
                             continue;
                         }
@@ -442,6 +498,7 @@ public final class VoxelGreedyMesher {
             long[] outNonAirMask,
             byte[] outNonAirRows) {
         int fullCell = stride * stride;
+        boolean strideSectionAligned = (minWorldY & (stride - 1)) == 0;
         for (int bx = 0; bx < sizeX; bx++) {
             int xStart = bx * stride;
             int cIdx = xStart >> 4;
@@ -451,51 +508,138 @@ public final class VoxelGreedyMesher {
             }
             int lxBase = xStart & 15;
             long bit = 1L << bx;
+            int lastSecY = Integer.MIN_VALUE;
+            VoxelSection cachedSec = null;
             if (stride == 1) {
-                for (int by = 0; by < sizeY; by++) {
-                    int v = chunk.voxelAtWorldY(lxBase, minWorldY + by, neighborLz);
-                    if (!VoxelSection.isAir(v)) {
-                        outNonAirMask[by] |= bit;
-                        if (VoxelSection.isOpaque(v)) {
-                            outOpaqueMask[by] |= bit;
+                for (int by = 0; by < sizeY; ) {
+                    int wy = minWorldY + by;
+                    int secY = wy >> 4;
+                    if (secY != lastSecY) {
+                        lastSecY = secY;
+                        cachedSec = chunk.sectionAtY(secY);
+                    }
+                    int remInSec = Math.min(sizeY - by, 16 - (wy & 15));
+                    if (cachedSec.isEmpty()) {
+                        by += remInSec;
+                        continue;
+                    }
+                    if (cachedSec.isUniform()) {
+                        int uv = cachedSec.uniformValue();
+                        if (!VoxelSection.isAir(uv)) {
+                            boolean opaque = VoxelSection.isOpaque(uv);
+                            for (int i = 0; i < remInSec; i++) {
+                                outNonAirMask[by + i] |= bit;
+                                if (opaque) {
+                                    outOpaqueMask[by + i] |= bit;
+                                }
+                            }
+                        }
+                        by += remInSec;
+                        continue;
+                    }
+                    int lyBase = wy & 15;
+                    for (int i = 0; i < remInSec; i++) {
+                        int v = cachedSec.get(lxBase, lyBase + i, neighborLz);
+                        if (!VoxelSection.isAir(v)) {
+                            outNonAirMask[by + i] |= bit;
+                            if (VoxelSection.isOpaque(v)) {
+                                outOpaqueMask[by + i] |= bit;
+                            }
                         }
                     }
+                    by += remInSec;
                 }
             } else {
                 for (int by = 0; by < sizeY; by++) {
                     int yStart = minWorldY + by * stride;
-                    int opaqueCount = 0;
-                    int contiguousNonAirRows = 0;
-                    boolean nonAirBroken = false;
-                    for (int dy = 0; dy < stride; dy++) {
-                        int wy = yStart + dy;
-                        int rowNonAir = 0;
-                        for (int dx = 0; dx < stride; dx++) {
-                            int v = chunk.voxelAtWorldY(lxBase + dx, wy, neighborLz);
-                            if (!VoxelSection.isAir(v)) {
-                                rowNonAir++;
-                                if (VoxelSection.isOpaque(v)) {
-                                    opaqueCount++;
+                    if (strideSectionAligned) {
+                        int secY = yStart >> 4;
+                        if (secY != lastSecY) {
+                            lastSecY = secY;
+                            cachedSec = chunk.sectionAtY(secY);
+                        }
+                        if (cachedSec.isEmpty()) {
+                            continue;
+                        }
+                        if (cachedSec.isUniform()) {
+                            int uv = cachedSec.uniformValue();
+                            if (!VoxelSection.isAir(uv)) {
+                                if (outNonAirRows != null) {
+                                    outNonAirRows[by * sizeX + bx] = (byte) stride;
+                                }
+                                outNonAirMask[by] |= bit;
+                                if (VoxelSection.isOpaque(uv)) {
+                                    outOpaqueMask[by] |= bit;
+                                }
+                            }
+                            continue;
+                        }
+                        int lyBase = yStart & 15;
+                        int opaqueCount = 0;
+                        int contiguousNonAirRows = 0;
+                        boolean nonAirBroken = false;
+                        for (int dy = 0; dy < stride; dy++) {
+                            int ly = lyBase + dy;
+                            int rowNonAir = 0;
+                            for (int dx = 0; dx < stride; dx++) {
+                                int v = cachedSec.get(lxBase + dx, ly, neighborLz);
+                                if (!VoxelSection.isAir(v)) {
+                                    rowNonAir++;
+                                    if (VoxelSection.isOpaque(v)) {
+                                        opaqueCount++;
+                                    }
+                                }
+                            }
+                            if (!nonAirBroken) {
+                                if (rowNonAir == stride) {
+                                    contiguousNonAirRows++;
+                                } else {
+                                    nonAirBroken = true;
                                 }
                             }
                         }
-                        if (!nonAirBroken) {
-                            if (rowNonAir == stride) {
-                                contiguousNonAirRows++;
-                            } else {
-                                nonAirBroken = true;
+                        if (outNonAirRows != null) {
+                            outNonAirRows[by * sizeX + bx] = (byte) contiguousNonAirRows;
+                        }
+                        if (contiguousNonAirRows == stride) {
+                            outNonAirMask[by] |= bit;
+                        }
+                        if (opaqueCount == fullCell) {
+                            outOpaqueMask[by] |= bit;
+                        }
+                    } else {
+                        int opaqueCount = 0;
+                        int contiguousNonAirRows = 0;
+                        boolean nonAirBroken = false;
+                        for (int dy = 0; dy < stride; dy++) {
+                            int wy = yStart + dy;
+                            int rowNonAir = 0;
+                            for (int dx = 0; dx < stride; dx++) {
+                                int v = chunk.voxelAtWorldY(lxBase + dx, wy, neighborLz);
+                                if (!VoxelSection.isAir(v)) {
+                                    rowNonAir++;
+                                    if (VoxelSection.isOpaque(v)) {
+                                        opaqueCount++;
+                                    }
+                                }
+                            }
+                            if (!nonAirBroken) {
+                                if (rowNonAir == stride) {
+                                    contiguousNonAirRows++;
+                                } else {
+                                    nonAirBroken = true;
+                                }
                             }
                         }
-                    }
-                    if (outNonAirRows != null) {
-                        outNonAirRows[by * sizeX + bx] = (byte) contiguousNonAirRows;
-                    }
-                    if (contiguousNonAirRows == stride) {
-                        outNonAirMask[by] |= bit;
-                    }
-                    // Require 100% opaque coverage so stride >= 2 terrain walls never open X-ray slits at height transitions
-                    if (opaqueCount == fullCell) {
-                        outOpaqueMask[by] |= bit;
+                        if (outNonAirRows != null) {
+                            outNonAirRows[by * sizeX + bx] = (byte) contiguousNonAirRows;
+                        }
+                        if (contiguousNonAirRows == stride) {
+                            outNonAirMask[by] |= bit;
+                        }
+                        if (opaqueCount == fullCell) {
+                            outOpaqueMask[by] |= bit;
+                        }
                     }
                 }
             }
@@ -513,6 +657,7 @@ public final class VoxelGreedyMesher {
             long[] outNonAirMask,
             byte[] outNonAirRows) {
         int fullCell = stride * stride;
+        boolean strideSectionAligned = (minWorldY & (stride - 1)) == 0;
         for (int bz = 0; bz < sizeZ; bz++) {
             int zStart = bz * stride;
             int cIdx = zStart >> 4;
@@ -522,50 +667,138 @@ public final class VoxelGreedyMesher {
             }
             int lzBase = zStart & 15;
             long bit = 1L << bz;
+            int lastSecY = Integer.MIN_VALUE;
+            VoxelSection cachedSec = null;
             if (stride == 1) {
-                for (int by = 0; by < sizeY; by++) {
-                    int v = chunk.voxelAtWorldY(neighborLx, minWorldY + by, lzBase);
-                    if (!VoxelSection.isAir(v)) {
-                        outNonAirMask[by] |= bit;
-                        if (VoxelSection.isOpaque(v)) {
-                            outOpaqueMask[by] |= bit;
+                for (int by = 0; by < sizeY; ) {
+                    int wy = minWorldY + by;
+                    int secY = wy >> 4;
+                    if (secY != lastSecY) {
+                        lastSecY = secY;
+                        cachedSec = chunk.sectionAtY(secY);
+                    }
+                    int remInSec = Math.min(sizeY - by, 16 - (wy & 15));
+                    if (cachedSec.isEmpty()) {
+                        by += remInSec;
+                        continue;
+                    }
+                    if (cachedSec.isUniform()) {
+                        int uv = cachedSec.uniformValue();
+                        if (!VoxelSection.isAir(uv)) {
+                            boolean opaque = VoxelSection.isOpaque(uv);
+                            for (int i = 0; i < remInSec; i++) {
+                                outNonAirMask[by + i] |= bit;
+                                if (opaque) {
+                                    outOpaqueMask[by + i] |= bit;
+                                }
+                            }
+                        }
+                        by += remInSec;
+                        continue;
+                    }
+                    int lyBase = wy & 15;
+                    for (int i = 0; i < remInSec; i++) {
+                        int v = cachedSec.get(neighborLx, lyBase + i, lzBase);
+                        if (!VoxelSection.isAir(v)) {
+                            outNonAirMask[by + i] |= bit;
+                            if (VoxelSection.isOpaque(v)) {
+                                outOpaqueMask[by + i] |= bit;
+                            }
                         }
                     }
+                    by += remInSec;
                 }
             } else {
                 for (int by = 0; by < sizeY; by++) {
                     int yStart = minWorldY + by * stride;
-                    int opaqueCount = 0;
-                    int contiguousNonAirRows = 0;
-                    boolean nonAirBroken = false;
-                    for (int dy = 0; dy < stride; dy++) {
-                        int wy = yStart + dy;
-                        int rowNonAir = 0;
-                        for (int dz = 0; dz < stride; dz++) {
-                            int v = chunk.voxelAtWorldY(neighborLx, wy, lzBase + dz);
-                            if (!VoxelSection.isAir(v)) {
-                                rowNonAir++;
-                                if (VoxelSection.isOpaque(v)) {
-                                    opaqueCount++;
+                    if (strideSectionAligned) {
+                        int secY = yStart >> 4;
+                        if (secY != lastSecY) {
+                            lastSecY = secY;
+                            cachedSec = chunk.sectionAtY(secY);
+                        }
+                        if (cachedSec.isEmpty()) {
+                            continue;
+                        }
+                        if (cachedSec.isUniform()) {
+                            int uv = cachedSec.uniformValue();
+                            if (!VoxelSection.isAir(uv)) {
+                                if (outNonAirRows != null) {
+                                    outNonAirRows[by * sizeZ + bz] = (byte) stride;
+                                }
+                                outNonAirMask[by] |= bit;
+                                if (VoxelSection.isOpaque(uv)) {
+                                    outOpaqueMask[by] |= bit;
+                                }
+                            }
+                            continue;
+                        }
+                        int lyBase = yStart & 15;
+                        int opaqueCount = 0;
+                        int contiguousNonAirRows = 0;
+                        boolean nonAirBroken = false;
+                        for (int dy = 0; dy < stride; dy++) {
+                            int ly = lyBase + dy;
+                            int rowNonAir = 0;
+                            for (int dz = 0; dz < stride; dz++) {
+                                int v = cachedSec.get(neighborLx, ly, lzBase + dz);
+                                if (!VoxelSection.isAir(v)) {
+                                    rowNonAir++;
+                                    if (VoxelSection.isOpaque(v)) {
+                                        opaqueCount++;
+                                    }
+                                }
+                            }
+                            if (!nonAirBroken) {
+                                if (rowNonAir == stride) {
+                                    contiguousNonAirRows++;
+                                } else {
+                                    nonAirBroken = true;
                                 }
                             }
                         }
-                        if (!nonAirBroken) {
-                            if (rowNonAir == stride) {
-                                contiguousNonAirRows++;
-                            } else {
-                                nonAirBroken = true;
+                        if (outNonAirRows != null) {
+                            outNonAirRows[by * sizeZ + bz] = (byte) contiguousNonAirRows;
+                        }
+                        if (contiguousNonAirRows == stride) {
+                            outNonAirMask[by] |= bit;
+                        }
+                        if (opaqueCount == fullCell) {
+                            outOpaqueMask[by] |= bit;
+                        }
+                    } else {
+                        int opaqueCount = 0;
+                        int contiguousNonAirRows = 0;
+                        boolean nonAirBroken = false;
+                        for (int dy = 0; dy < stride; dy++) {
+                            int wy = yStart + dy;
+                            int rowNonAir = 0;
+                            for (int dz = 0; dz < stride; dz++) {
+                                int v = chunk.voxelAtWorldY(neighborLx, wy, lzBase + dz);
+                                if (!VoxelSection.isAir(v)) {
+                                    rowNonAir++;
+                                    if (VoxelSection.isOpaque(v)) {
+                                        opaqueCount++;
+                                    }
+                                }
+                            }
+                            if (!nonAirBroken) {
+                                if (rowNonAir == stride) {
+                                    contiguousNonAirRows++;
+                                } else {
+                                    nonAirBroken = true;
+                                }
                             }
                         }
-                    }
-                    if (outNonAirRows != null) {
-                        outNonAirRows[by * sizeZ + bz] = (byte) contiguousNonAirRows;
-                    }
-                    if (contiguousNonAirRows == stride) {
-                        outNonAirMask[by] |= bit;
-                    }
-                    if (opaqueCount == fullCell) {
-                        outOpaqueMask[by] |= bit;
+                        if (outNonAirRows != null) {
+                            outNonAirRows[by * sizeZ + bz] = (byte) contiguousNonAirRows;
+                        }
+                        if (contiguousNonAirRows == stride) {
+                            outNonAirMask[by] |= bit;
+                        }
+                        if (opaqueCount == fullCell) {
+                            outOpaqueMask[by] |= bit;
+                        }
                     }
                 }
             }
@@ -676,8 +909,8 @@ public final class VoxelGreedyMesher {
         int sizeZ = grid.sizeZ();
         int minWorldY = grid.minWorldY();
 
-        TileMaterialCache matCache = new TileMaterialCache(blockPalette, biomePalette, colorResolver);
         MesherScratch scratch = THREAD_SCRATCH.get();
+        TileMaterialCache matCache = scratch.prepareMaterialCache(blockPalette, biomePalette, colorResolver);
 
         // Precompute topmost sky-facing opaque & water column tints for smooth 3x3 biome blend
         // Y-outer sequential scan hits L1 cache linearly instead of striding 16 KB per inner iteration!
@@ -690,7 +923,6 @@ public final class VoxelGreedyMesher {
         Arrays.fill(topOpaqueY, 0, xzCount, -1);
 
         int[] voxels = grid.voxels();
-        boolean hasAnyWater = false;
         int maxNonAirY = -1;
         int remainingCols = xzCount;
 
@@ -710,7 +942,6 @@ public final class VoxelGreedyMesher {
                 int blkId = VoxelSection.blockId(v);
                 int bioId = VoxelSection.biomeId(v);
                 if (VoxelSection.isWater(v)) {
-                    hasAnyWater = true;
                     if (waterRawTint[xzIdx] < 0) {
                         waterRawTint[xzIdx] = matCache.tint(blkId, bioId, true, NORMAL_POS_Y);
                     }
@@ -729,39 +960,53 @@ public final class VoxelGreedyMesher {
             return new MeshResult(0, 0, 0, false, minWorldY, minWorldY);
         }
 
-        Emitter emitter = new Emitter(vertexOut, indexOut, minBuildHeight);
+        // Conservative airtight solid terrain horizon Y: only set when EVERY column in the 64x64 tile has solid ground
+        int solidHorizonY = Integer.MIN_VALUE;
+        if (remainingCols == 0) {
+            int minTop = Integer.MAX_VALUE;
+            for (int i = 0; i < xzCount; i++) {
+                if (topOpaqueY[i] < minTop) {
+                    minTop = topOpaqueY[i];
+                }
+            }
+            if (minTop >= 0) {
+                solidHorizonY = minWorldY + minTop * stride;
+            }
+        }
+
+        Emitter emitter = new Emitter(vertexOut, indexOut, minBuildHeight, Integer.numberOfTrailingZeros(stride));
         int activeSizeY = maxNonAirY + 1;
         int maxSlice = Math.max(xzCount, Math.max(sizeX, sizeZ) * activeSizeY);
         scratch.ensureSliceCapacity(maxSlice);
         if (scratch.metaDirty) {
             scratch.clearMeta(scratch.meta.length);
-            scratch.metaDirty = false;
         }
+        // Mark dirty BEFORE entering passes so any mid-slice overflow or runtime exception forces cleanup on next tile
+        scratch.metaDirty = true;
 
         int[] opaqueDirQuads = new int[DIR_BUCKET_COUNT];
         int[] waterDirQuads = new int[WATER_BUCKET_COUNT];
 
-        // Pass 1: All 6 opaque faces partitioned into 6 contiguous directional buckets (+Y, +Z, +X, -Z, -X, -Y)
+        // Pass 1: Build opaque/water/nonAir bitmasks in one pass + emit all 6 opaque face buckets
         if (!meshOpaqueFaces(
                 grid, activeSizeY, matCache,
                 opaqueRawTint, topOpaqueY, minBuildHeight, minWorldY, stride, borderMasks,
                 crossChunkMerge, opaqueDirQuads, emitter, scratch)) {
-            scratch.metaDirty = true;
             return emitter.overflowResult(emitter.indexCount());
         }
 
         int opaqueIndexCount = emitter.indexCount();
 
         // Pass 2: Translucent water surface (+Y) and greedy-meshed exposed vertical water edges (+Z, -Z, +X, -X)
-        if (hasAnyWater && !meshWaterFaces(
+        if (scratch.hasAnyWater && !meshWaterFaces(
                 volume1xOrNull, precomputedWaterDrops, grid, activeSizeY, matCache,
                 waterRawTint, minBuildHeight, minWorldY, stride, borderMasks,
                 crossChunkMerge, waterDirQuads, emitter, scratch)) {
-            scratch.metaDirty = true;
             return emitter.overflowResult(opaqueIndexCount);
         }
 
-        return emitter.successResult(opaqueIndexCount, opaqueDirQuads, waterDirQuads);
+        scratch.metaDirty = false;
+        return emitter.successResult(opaqueIndexCount, solidHorizonY, opaqueDirQuads, waterDirQuads);
     }
 
     private static boolean meshOpaqueFaces(
@@ -783,23 +1028,39 @@ public final class VoxelGreedyMesher {
         int planeStride = sizeX * sizeZ;
         int[] voxels = grid.voxels();
 
-        // Build L1-cache-resident 64-bit X-row bitmasks (sizeX <= 64 always fits in 1 long)
+        // Build L1-cache-resident 64-bit X-row bitmasks for opaque, water, and non-air in ONE single pass
+        // (also detects water underneath opaque overhangs such as cave pools, bridges, and tree canopies!)
         int rowCount = activeSizeY * sizeZ;
         long[] opaqueBits = scratch.ensureOpaqueBits(rowCount);
+        long[] waterBits = scratch.ensureWaterBits(rowCount);
+        long[] nonAirBits = scratch.ensureNonAirBits(rowCount);
+        boolean anyWater = false;
         for (int y = 0; y < activeSizeY; y++) {
             int yBase = y * planeStride;
             int rowIdxBase = y * sizeZ;
             for (int z = 0; z < sizeZ; z++) {
                 int zOff = yBase + z * sizeX;
-                long bits = 0L;
+                long oBits = 0L;
+                long wBits = 0L;
                 for (int x = 0; x < sizeX; x++) {
-                    if (VoxelSection.isOpaque(voxels[zOff + x])) {
-                        bits |= (1L << x);
+                    int v = voxels[zOff + x];
+                    if (v != 0 && !VoxelSection.isAir(v)) {
+                        long bit = 1L << x;
+                        if (VoxelSection.isWater(v)) {
+                            wBits |= bit;
+                            anyWater = true;
+                        } else {
+                            oBits |= bit;
+                        }
                     }
                 }
-                opaqueBits[rowIdxBase + z] = bits;
+                int rIdx = rowIdxBase + z;
+                opaqueBits[rIdx] = oBits;
+                waterBits[rIdx] = wBits;
+                nonAirBits[rIdx] = oBits | wBits;
             }
         }
+        scratch.hasAnyWater = anyWater;
 
         long[] visX = scratch.ensureVisX(rowCount);
 
@@ -882,7 +1143,8 @@ public final class VoxelGreedyMesher {
             int rowIdxBase = y * sizeZ;
             int nyRowIdxBase = ny * sizeZ;
             int secIdx = crossChunkMerge ? 0 : clampSectionIndex((worldYBase - minBuildHeight) >> 4);
-            boolean anyVisible = false;
+            int minZ = sizeZ;
+            int maxZ = -1;
 
             for (int z = 0; z < sizeZ; z++) {
                 long rowBits = opaqueBits[rowIdxBase + z];
@@ -895,8 +1157,21 @@ public final class VoxelGreedyMesher {
                     continue;
                 }
                 int zOff = z * sizeX;
-                int ay = y + nyOffset;
                 int lcz = crossChunkMerge ? 0 : clampChunkLocal((z * stride) >> 4);
+
+                long rPrev = 0L;
+                long rCurr = 0L;
+                long rNext = 0L;
+                boolean hasAoOccluders = false;
+                if (nyInBounds) {
+                    rPrev = (z > 0) ? opaqueBits[nyRowIdxBase + z - 1] : 0L;
+                    rCurr = nBits;
+                    rNext = (z + 1 < sizeZ) ? opaqueBits[nyRowIdxBase + z + 1] : 0L;
+                    hasAoOccluders = (rPrev | rCurr | rNext) != 0L;
+                }
+
+                if (z < minZ) minZ = z;
+                if (z > maxZ) maxZ = z;
 
                 while (vis != 0L) {
                     int x = Long.numberOfTrailingZeros(vis);
@@ -905,29 +1180,32 @@ public final class VoxelGreedyMesher {
                     int v = voxels[yBase + zOff + x];
                     int neighbor = nyInBounds ? voxels[nyBase + zOff + x] : 0;
 
-                    int ao0;
-                    int ao1;
-                    int ao2;
-                    int ao3;
-                    if (isTop) {
-                        ao0 = computeCornerAoHoriz(opaqueBits, sizeX, activeSizeY, sizeZ, x, ay, z, -1, -1);
-                        ao1 = computeCornerAoHoriz(opaqueBits, sizeX, activeSizeY, sizeZ, x, ay, z, -1, 1);
-                        ao2 = computeCornerAoHoriz(opaqueBits, sizeX, activeSizeY, sizeZ, x, ay, z, 1, 1);
-                        ao3 = computeCornerAoHoriz(opaqueBits, sizeX, activeSizeY, sizeZ, x, ay, z, 1, -1);
-                    } else {
-                        ao0 = computeCornerAoHoriz(opaqueBits, sizeX, activeSizeY, sizeZ, x, ay, z, -1, -1);
-                        ao1 = computeCornerAoHoriz(opaqueBits, sizeX, activeSizeY, sizeZ, x, ay, z, 1, -1);
-                        ao2 = computeCornerAoHoriz(opaqueBits, sizeX, activeSizeY, sizeZ, x, ay, z, 1, 1);
-                        ao3 = computeCornerAoHoriz(opaqueBits, sizeX, activeSizeY, sizeZ, x, ay, z, -1, 1);
+                    int ao4 = 0;
+                    if (hasAoOccluders) {
+                        long xmBit = (x > 0) ? (1L << (x - 1)) : 0L;
+                        long xBit = 1L << x;
+                        long xpBit = (x + 1 < sizeX) ? (1L << (x + 1)) : 0L;
+                        int sXm = (rCurr & xmBit) != 0L ? 1 : 0;
+                        int sXp = (rCurr & xpBit) != 0L ? 1 : 0;
+                        int sZm = (rPrev & xBit) != 0L ? 1 : 0;
+                        int sZp = (rNext & xBit) != 0L ? 1 : 0;
+                        int cMM = (rPrev & xmBit) != 0L ? 1 : 0;
+                        int cMP = (rNext & xmBit) != 0L ? 1 : 0;
+                        int cPM = (rPrev & xpBit) != 0L ? 1 : 0;
+                        int cPP = (rNext & xpBit) != 0L ? 1 : 0;
+                        int aoMM = (sXm & sZm) != 0 ? 3 : (sXm + sZm + cMM);
+                        int aoMP = (sXm & sZp) != 0 ? 3 : (sXm + sZp + cMP);
+                        int aoPP = (sXp & sZp) != 0 ? 3 : (sXp + sZp + cPP);
+                        int aoPM = (sXp & sZm) != 0 ? 3 : (sXp + sZm + cPM);
+                        ao4 = isTop ? packAo4(aoMM, aoMP, aoPP, aoPM) : packAo4(aoMM, aoPM, aoPP, aoMP);
                     }
-                    int ao4 = packAo4(ao0, ao1, ao2, ao3);
 
                     int blockId = VoxelSection.blockId(v);
                     int biomeId = VoxelSection.biomeId(v);
                     int texLayer = matCache.texLayer(blockId, false, normalIdx);
                     int rawTint = matCache.tint(blockId, biomeId, false, normalIdx);
                     int tint = (isTop && y == topOpaqueY[zOff + x] && rawTint != 0xFFFFFF)
-                            ? blend3x3Tint(opaqueRawTint, sizeX, x, z, rawTint)
+                            ? blend3x3Tint(opaqueRawTint, sizeX, sizeZ, x, z, rawTint)
                             : rawTint;
                     int rough = matCache.roughness(blockId, false, normalIdx);
                     int sky = (!VoxelSection.isAir(neighbor)) ? VoxelSection.skyLight(neighbor) : VoxelSection.skyLight(v);
@@ -936,17 +1214,16 @@ public final class VoxelGreedyMesher {
                             : VoxelSection.blockLight(v);
 
                     int lcx = crossChunkMerge ? 0 : clampChunkLocal((x * stride) >> 4);
-                    int baseFlags = VoxelSection.isSkyExposed(v) ? FLAG_SKY_EXPOSED : 0;
+                    int baseFlags = matCache.foliage(blockId) ? FLAG_FOLIAGE : 0;
 
                     int idx = zOff + x;
                     scratch.meta[idx] = packSliceMeta(ao4, baseFlags, sky, blk, secIdx, lcx, lcz);
                     scratch.tex[idx] = (texLayer & 0x7FF) | ((rough & 0xF) << 12);
                     scratch.tint[idx] = tint & 0xFFFFFF;
-                    anyVisible = true;
                 }
             }
-            if (anyVisible && !greedyEmitHoriz(
-                    scratch, sizeX, sizeZ, isTop, worldYBase, stride, emitter)) {
+            if (maxZ >= minZ && !greedyEmitHoriz(
+                    scratch, sizeX, minZ, maxZ, isTop, worldYBase, stride, emitter)) {
                 return false;
             }
         }
@@ -974,7 +1251,8 @@ public final class VoxelGreedyMesher {
         int nzOffset = isPosZ ? 1 : -1;
 
         for (int z = 0; z < sizeZ; z++) {
-            boolean anyVisible = false;
+            int minY = activeSizeY;
+            int maxY = -1;
             int az = z + nzOffset;
             boolean azInBounds = az >= 0 && az < sizeZ;
             int zOff = z * sizeX;
@@ -1002,6 +1280,20 @@ public final class VoxelGreedyMesher {
                 int rowAz = yBase + azOff;
                 int sliceRow = y * sizeX;
 
+                long rBelow = 0L;
+                long rCurr = 0L;
+                long rAbove = 0L;
+                boolean hasAoOccluders = false;
+                if (azInBounds) {
+                    rBelow = (y > 0) ? opaqueBits[(y - 1) * sizeZ + az] : 0L;
+                    rCurr = nBits;
+                    rAbove = (y + 1 < activeSizeY) ? opaqueBits[(y + 1) * sizeZ + az] : 0L;
+                    hasAoOccluders = (rBelow | rCurr | rAbove) != 0L;
+                }
+
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+
                 while (vis != 0L) {
                     int x = Long.numberOfTrailingZeros(vis);
                     vis &= (vis - 1L);
@@ -1009,22 +1301,25 @@ public final class VoxelGreedyMesher {
                     int v = voxels[rowZ + x];
                     int neighbor = azInBounds ? voxels[rowAz + x] : 0;
 
-                    int ao0;
-                    int ao1;
-                    int ao2;
-                    int ao3;
-                    if (isPosZ) {
-                        ao0 = computeCornerAoZY(opaqueBits, sizeX, activeSizeY, sizeZ, x, y, az, -1, 1);
-                        ao1 = computeCornerAoZY(opaqueBits, sizeX, activeSizeY, sizeZ, x, y, az, -1, -1);
-                        ao2 = computeCornerAoZY(opaqueBits, sizeX, activeSizeY, sizeZ, x, y, az, 1, -1);
-                        ao3 = computeCornerAoZY(opaqueBits, sizeX, activeSizeY, sizeZ, x, y, az, 1, 1);
-                    } else {
-                        ao0 = computeCornerAoZY(opaqueBits, sizeX, activeSizeY, sizeZ, x, y, az, 1, 1);
-                        ao1 = computeCornerAoZY(opaqueBits, sizeX, activeSizeY, sizeZ, x, y, az, 1, -1);
-                        ao2 = computeCornerAoZY(opaqueBits, sizeX, activeSizeY, sizeZ, x, y, az, -1, -1);
-                        ao3 = computeCornerAoZY(opaqueBits, sizeX, activeSizeY, sizeZ, x, y, az, -1, 1);
+                    int ao4 = 0;
+                    if (hasAoOccluders) {
+                        long xmBit = (x > 0) ? (1L << (x - 1)) : 0L;
+                        long xBit = 1L << x;
+                        long xpBit = (x + 1 < sizeX) ? (1L << (x + 1)) : 0L;
+                        int sXm = (rCurr & xmBit) != 0L ? 1 : 0;
+                        int sXp = (rCurr & xpBit) != 0L ? 1 : 0;
+                        int sYm = (rBelow & xBit) != 0L ? 1 : 0;
+                        int sYp = (rAbove & xBit) != 0L ? 1 : 0;
+                        int cMP = (rAbove & xmBit) != 0L ? 1 : 0;
+                        int cMM = (rBelow & xmBit) != 0L ? 1 : 0;
+                        int cPM = (rBelow & xpBit) != 0L ? 1 : 0;
+                        int cPP = (rAbove & xpBit) != 0L ? 1 : 0;
+                        int aoMP = (sXm & sYp) != 0 ? 3 : (sXm + sYp + cMP);
+                        int aoMM = (sXm & sYm) != 0 ? 3 : (sXm + sYm + cMM);
+                        int aoPM = (sXp & sYm) != 0 ? 3 : (sXp + sYm + cPM);
+                        int aoPP = (sXp & sYp) != 0 ? 3 : (sXp + sYp + cPP);
+                        ao4 = isPosZ ? packAo4(aoMP, aoMM, aoPM, aoPP) : packAo4(aoPP, aoPM, aoMM, aoMP);
                     }
-                    int ao4 = packAo4(ao0, ao1, ao2, ao3);
 
                     int blockId = VoxelSection.blockId(v);
                     int biomeId = VoxelSection.biomeId(v);
@@ -1038,18 +1333,17 @@ public final class VoxelGreedyMesher {
                             : VoxelSection.blockLight(v);
 
                     int lcx = crossChunkMerge ? 0 : clampChunkLocal((x * stride) >> 4);
-                    int baseFlags = (VoxelSection.isSkyExposed(v) ? FLAG_SKY_EXPOSED : 0)
-                            | (grassOverhang ? FLAG_GRASS_SIDE : 0);
+                    int baseFlags = (grassOverhang ? FLAG_GRASS_SIDE : 0)
+                            | (matCache.foliage(blockId) ? FLAG_FOLIAGE : 0);
 
                     int idx = sliceRow + x;
                     scratch.meta[idx] = packSliceMeta(ao4, baseFlags, sky, blk, secIdx, lcx, lcz);
                     scratch.tex[idx] = (texLayer & 0x7FF) | ((rough & 0xF) << 12);
                     scratch.tint[idx] = tint & 0xFFFFFF;
-                    anyVisible = true;
                 }
             }
-            if (anyVisible && !greedyEmitZSide(
-                    scratch, sizeX, activeSizeY, isPosZ, z, minWorldY, stride, emitter)) {
+            if (maxY >= minY && !greedyEmitZSide(
+                    scratch, sizeX, minY, maxY, isPosZ, z, minWorldY, stride, emitter)) {
                 return false;
             }
         }
@@ -1077,12 +1371,14 @@ public final class VoxelGreedyMesher {
         int normalIdx = isPosX ? NORMAL_POS_X : NORMAL_NEG_X;
         int nxOffset = isPosX ? 1 : -1;
         long posXEdgeBit = 1L << (sizeX - 1);
+        long[] visXRowMask = scratch.ensureVisXRowMask(activeSizeY);
 
         long activeXMask = 0L;
         if (isPosX) {
             for (int y = 0; y < activeSizeY; y++) {
                 long edgeMask = (edgeMaskArr != null && y < edgeMaskArr.length) ? edgeMaskArr[y] : 0L;
                 int rowBase = y * sizeZ;
+                long rowOr = 0L;
                 for (int z = 0; z < sizeZ; z++) {
                     int idx = rowBase + z;
                     long row = opaqueBits[idx];
@@ -1091,13 +1387,16 @@ public final class VoxelGreedyMesher {
                         m &= ~posXEdgeBit;
                     }
                     visX[idx] = m;
-                    activeXMask |= m;
+                    rowOr |= m;
                 }
+                visXRowMask[y] = rowOr;
+                activeXMask |= rowOr;
             }
         } else {
             for (int y = 0; y < activeSizeY; y++) {
                 long edgeMask = (edgeMaskArr != null && y < edgeMaskArr.length) ? edgeMaskArr[y] : 0L;
                 int rowBase = y * sizeZ;
+                long rowOr = 0L;
                 for (int z = 0; z < sizeZ; z++) {
                     int idx = rowBase + z;
                     long row = opaqueBits[idx];
@@ -1106,8 +1405,10 @@ public final class VoxelGreedyMesher {
                         m &= ~1L;
                     }
                     visX[idx] = m;
-                    activeXMask |= m;
+                    rowOr |= m;
                 }
+                visXRowMask[y] = rowOr;
+                activeXMask |= rowOr;
             }
         }
 
@@ -1116,42 +1417,56 @@ public final class VoxelGreedyMesher {
             activeXMask &= (activeXMask - 1L);
             long bit = 1L << x;
 
-            boolean anyVisible = false;
+            int minY = activeSizeY;
+            int maxY = -1;
             int ax = x + nxOffset;
             boolean axInBounds = ax >= 0 && ax < sizeX;
+            long axBit = axInBounds ? (1L << ax) : 0L;
             int lcx = crossChunkMerge ? 0 : clampChunkLocal((x * stride) >> 4);
 
             for (int y = 0; y < activeSizeY; y++) {
+                if ((visXRowMask[y] & bit) == 0L) {
+                    continue;
+                }
                 int worldYBase = minWorldY + y * stride;
                 int secIdx = crossChunkMerge ? 0 : clampSectionIndex((worldYBase - minBuildHeight) >> 4);
                 int yBase = y * planeStride;
                 int rowIdxBase = y * sizeZ;
                 int sliceRow = y * sizeZ;
+                boolean hasBelow = y > 0;
+                boolean hasAbove = y + 1 < activeSizeY;
+                int rowBelowBase = (y - 1) * sizeZ;
+                int rowAboveBase = (y + 1) * sizeZ;
 
                 for (int z = 0; z < sizeZ; z++) {
                     if ((visX[rowIdxBase + z] & bit) == 0L) {
                         continue;
                     }
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+
                     int zBase = yBase + z * sizeX;
                     int v = voxels[zBase + x];
                     int neighbor = axInBounds ? voxels[zBase + ax] : 0;
 
-                    int ao0;
-                    int ao1;
-                    int ao2;
-                    int ao3;
-                    if (isPosX) {
-                        ao0 = computeCornerAoXY(opaqueBits, sizeX, activeSizeY, sizeZ, ax, y, z, 1, 1);
-                        ao1 = computeCornerAoXY(opaqueBits, sizeX, activeSizeY, sizeZ, ax, y, z, 1, -1);
-                        ao2 = computeCornerAoXY(opaqueBits, sizeX, activeSizeY, sizeZ, ax, y, z, -1, -1);
-                        ao3 = computeCornerAoXY(opaqueBits, sizeX, activeSizeY, sizeZ, ax, y, z, -1, 1);
-                    } else {
-                        ao0 = computeCornerAoXY(opaqueBits, sizeX, activeSizeY, sizeZ, ax, y, z, -1, 1);
-                        ao1 = computeCornerAoXY(opaqueBits, sizeX, activeSizeY, sizeZ, ax, y, z, -1, -1);
-                        ao2 = computeCornerAoXY(opaqueBits, sizeX, activeSizeY, sizeZ, ax, y, z, 1, -1);
-                        ao3 = computeCornerAoXY(opaqueBits, sizeX, activeSizeY, sizeZ, ax, y, z, 1, 1);
+                    int ao4 = 0;
+                    if (axInBounds) {
+                        boolean hasZm = z > 0;
+                        boolean hasZp = z + 1 < sizeZ;
+                        int sZm = (hasZm && (opaqueBits[rowIdxBase + z - 1] & axBit) != 0L) ? 1 : 0;
+                        int sZp = (hasZp && (opaqueBits[rowIdxBase + z + 1] & axBit) != 0L) ? 1 : 0;
+                        int sYm = (hasBelow && (opaqueBits[rowBelowBase + z] & axBit) != 0L) ? 1 : 0;
+                        int sYp = (hasAbove && (opaqueBits[rowAboveBase + z] & axBit) != 0L) ? 1 : 0;
+                        int cMP = (hasZm && hasAbove && (opaqueBits[rowAboveBase + z - 1] & axBit) != 0L) ? 1 : 0;
+                        int cMM = (hasZm && hasBelow && (opaqueBits[rowBelowBase + z - 1] & axBit) != 0L) ? 1 : 0;
+                        int cPM = (hasZp && hasBelow && (opaqueBits[rowBelowBase + z + 1] & axBit) != 0L) ? 1 : 0;
+                        int cPP = (hasZp && hasAbove && (opaqueBits[rowAboveBase + z + 1] & axBit) != 0L) ? 1 : 0;
+                        int aoMP = (sZm & sYp) != 0 ? 3 : (sZm + sYp + cMP);
+                        int aoMM = (sZm & sYm) != 0 ? 3 : (sZm + sYm + cMM);
+                        int aoPM = (sZp & sYm) != 0 ? 3 : (sZp + sYm + cPM);
+                        int aoPP = (sZp & sYp) != 0 ? 3 : (sZp + sYp + cPP);
+                        ao4 = isPosX ? packAo4(aoPP, aoPM, aoMM, aoMP) : packAo4(aoMP, aoMM, aoPM, aoPP);
                     }
-                    int ao4 = packAo4(ao0, ao1, ao2, ao3);
 
                     int blockId = VoxelSection.blockId(v);
                     int biomeId = VoxelSection.biomeId(v);
@@ -1165,18 +1480,17 @@ public final class VoxelGreedyMesher {
                             : VoxelSection.blockLight(v);
 
                     int lcz = crossChunkMerge ? 0 : clampChunkLocal((z * stride) >> 4);
-                    int baseFlags = (VoxelSection.isSkyExposed(v) ? FLAG_SKY_EXPOSED : 0)
-                            | (grassOverhang ? FLAG_GRASS_SIDE : 0);
+                    int baseFlags = (grassOverhang ? FLAG_GRASS_SIDE : 0)
+                            | (matCache.foliage(blockId) ? FLAG_FOLIAGE : 0);
 
                     int idx = sliceRow + z;
                     scratch.meta[idx] = packSliceMeta(ao4, baseFlags, sky, blk, secIdx, lcx, lcz);
                     scratch.tex[idx] = (texLayer & 0x7FF) | ((rough & 0xF) << 12);
                     scratch.tint[idx] = tint & 0xFFFFFF;
-                    anyVisible = true;
                 }
             }
-            if (anyVisible && !greedyEmitXSide(
-                    scratch, sizeZ, activeSizeY, isPosX, x, minWorldY, stride, emitter)) {
+            if (maxY >= minY && !greedyEmitXSide(
+                    scratch, sizeZ, minY, maxY, isPosX, x, minWorldY, stride, emitter)) {
                 return false;
             }
         }
@@ -1203,26 +1517,10 @@ public final class VoxelGreedyMesher {
         int planeStride = sizeX * sizeZ;
         int[] voxels = grid.voxels();
 
-        // Build water and non-air bitmasks (nonAir = opaque | water) so vertical water walls cull against neighbor water & solid blocks!
+        // Reuse water & non-air bitmasks already built in Pass 1 (zero redundant full-volume scan!)
         int rowCount = activeSizeY * sizeZ;
-        long[] waterBits = scratch.ensureWaterBits(rowCount);
-        long[] nonAirBits = scratch.ensureNonAirBits(rowCount);
-        long[] opaqueBits = scratch.opaqueBits;
-        for (int y = 0; y < activeSizeY; y++) {
-            int yBase = y * planeStride;
-            int rowIdxBase = y * sizeZ;
-            for (int z = 0; z < sizeZ; z++) {
-                int zOff = yBase + z * sizeX;
-                long wBits = 0L;
-                for (int x = 0; x < sizeX; x++) {
-                    if (VoxelSection.isWater(voxels[zOff + x])) {
-                        wBits |= (1L << x);
-                    }
-                }
-                waterBits[rowIdxBase + z] = wBits;
-                nonAirBits[rowIdxBase + z] = opaqueBits[rowIdxBase + z] | wBits;
-            }
-        }
+        long[] waterBits = scratch.waterBits;
+        long[] nonAirBits = scratch.nonAirBits;
 
         // Track exact top-surface Y drop per (x, z) column when stride > 1 so oceans stay flush at Y=63 across ALL LOD strides!
         int[] topWaterCellY = null;
@@ -1243,7 +1541,8 @@ public final class VoxelGreedyMesher {
             int rowIdxBase = y * sizeZ;
             int aboveRowIdxBase = (y + 1) * sizeZ;
             boolean aboveInBounds = y + 1 < activeSizeY;
-            boolean anyVisible = false;
+            int minZ = sizeZ;
+            int maxZ = -1;
 
             for (int z = 0; z < sizeZ; z++) {
                 long wRow = waterBits[rowIdxBase + z];
@@ -1255,6 +1554,9 @@ public final class VoxelGreedyMesher {
                 if (vis == 0L) {
                     continue;
                 }
+                if (z < minZ) minZ = z;
+                if (z > maxZ) maxZ = z;
+
                 int zOff = z * sizeX;
                 int lcz = crossChunkMerge ? 0 : clampChunkLocal((z * stride) >> 4);
 
@@ -1296,21 +1598,19 @@ public final class VoxelGreedyMesher {
                     int bioId = VoxelSection.biomeId(v);
                     int texLayer = matCache.texLayer(blkId, true, NORMAL_POS_Y);
                     int rawTint = matCache.tint(blkId, bioId, true, NORMAL_POS_Y);
-                    int tint = blend3x3Tint(waterRawTint, sizeX, x, z, rawTint);
+                    int tint = blend3x3Tint(waterRawTint, sizeX, sizeZ, x, z, rawTint);
                     int sky = VoxelSection.skyLight(v);
                     int blk = VoxelSection.blockLight(v);
                     int lcx = crossChunkMerge ? 0 : clampChunkLocal((x * stride) >> 4);
-                    int baseFlags = FLAG_WATER | (VoxelSection.isSkyExposed(v) ? FLAG_SKY_EXPOSED : 0);
 
                     // Store depthBucket in aoSlot & topDrop in tex[12..15] so flat oceans merge cleanly at exact sea level
-                    scratch.meta[idx] = packSliceMeta(depthBucket, baseFlags, sky, blk, secIdx, lcx, lcz);
+                    scratch.meta[idx] = packSliceMeta(depthBucket, FLAG_WATER, sky, blk, secIdx, lcx, lcz);
                     scratch.tex[idx] = (texLayer & 0x7FF) | ((topDrop & 0xF) << 12);
                     scratch.tint[idx] = tint & 0xFFFFFF;
-                    anyVisible = true;
                 }
             }
 
-            if (anyVisible && !greedyEmitWaterHoriz(scratch, sizeX, sizeZ, worldYBase, stride, emitter)) {
+            if (maxZ >= minZ && !greedyEmitWaterHoriz(scratch, sizeX, minZ, maxZ, worldYBase, stride, emitter)) {
                 return false;
             }
         }
@@ -1327,7 +1627,8 @@ public final class VoxelGreedyMesher {
             long[] outerZMask = (dir == 0) ? edgePosZ : edgeNegZ;
             byte[] outerZRows = (dir == 0) ? edgePosZRows : edgeNegZRows;
             for (int z = 0; z < sizeZ; z++) {
-                boolean anyVisible = false;
+                int minY = activeSizeY;
+                int maxY = -1;
                 int az = z + nzOffset;
                 boolean azInBounds = az >= 0 && az < sizeZ;
                 int zOff = z * sizeX;
@@ -1349,17 +1650,25 @@ public final class VoxelGreedyMesher {
 
                     int worldYBase = minWorldY + y * stride;
                     int secIdx = crossChunkMerge ? 0 : clampSectionIndex((worldYBase - minBuildHeight) >> 4);
-                    int rowZ = y * planeStride + zOff;
+                    int yBase = y * planeStride;
+                    int rowZ = yBase + zOff;
                     int sliceRow = y * sizeX;
+                    long aboveNonAir = (y + 1 < activeSizeY) ? nonAirBits[(y + 1) * sizeZ + z] : 0L;
 
                     while (vis != 0L) {
                         int x = Long.numberOfTrailingZeros(vis);
                         vis &= (vis - 1L);
 
                         int colIdx = zOff + x;
-                        int topDrop = (topWaterCellY != null && topWaterCellY[colIdx] == y)
-                                ? (topWaterDrop[colIdx] & 0xFF)
-                                : 0;
+                        boolean hasAirAbove = (aboveNonAir & (1L << x)) == 0L;
+                        int topDrop = 0;
+                        if (stride > 1 && hasAirAbove) {
+                            if (precomputedWaterDrops != null) {
+                                topDrop = Math.max(0, precomputedWaterDrops[yBase + colIdx]);
+                            } else if (topWaterCellY != null && topWaterCellY[colIdx] == y) {
+                                topDrop = topWaterDrop[colIdx] & 0xFF;
+                            }
+                        }
                         if (!azInBounds && topDrop > 0 && outerZRows != null) {
                             int neededRows = stride - topDrop;
                             int rowOff = y * sizeX + x;
@@ -1373,21 +1682,21 @@ public final class VoxelGreedyMesher {
                         int bioId = VoxelSection.biomeId(v);
                         int texLayer = matCache.texLayer(blkId, true, NORMAL_POS_Z);
                         int rawTint = matCache.tint(blkId, bioId, true, NORMAL_POS_Z);
-                        int tint = blend3x3Tint(waterRawTint, sizeX, x, z, rawTint);
+                        int tint = blend3x3Tint(waterRawTint, sizeX, sizeZ, x, z, rawTint);
                         int sky = VoxelSection.skyLight(v);
                         int blk = VoxelSection.blockLight(v);
                         int lcx = crossChunkMerge ? 0 : clampChunkLocal((x * stride) >> 4);
-                        int baseFlags = FLAG_WATER | (VoxelSection.isSkyExposed(v) ? FLAG_SKY_EXPOSED : 0);
 
                         int idx = sliceRow + x;
-                        scratch.meta[idx] = packSliceMeta(4, baseFlags, sky, blk, secIdx, lcx, lcz);
+                        scratch.meta[idx] = packSliceMeta(4, FLAG_WATER, sky, blk, secIdx, lcx, lcz);
                         scratch.tex[idx] = (texLayer & 0x7FF) | ((topDrop & 0xF) << 12);
                         scratch.tint[idx] = tint & 0xFFFFFF;
-                        anyVisible = true;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
                     }
                 }
-                if (anyVisible && !greedyEmitWaterZSide(
-                        scratch, sizeX, activeSizeY, dir == 0, z, minWorldY, stride, emitter)) {
+                if (maxY >= minY && !greedyEmitWaterZSide(
+                        scratch, nonAirBits, sizeX, sizeZ, activeSizeY, minY, maxY, dir == 0, z, minWorldY, stride, emitter)) {
                     return false;
                 }
             }
@@ -1396,6 +1705,7 @@ public final class VoxelGreedyMesher {
 
         // Exposed vertical water boundaries (+X = bucket 3, -X = bucket 4)
         long[] visX = scratch.ensureVisX(rowCount);
+        long[] visXRowMask = scratch.ensureVisXRowMask(activeSizeY);
         long[] edgePosX = borderMasks != null ? borderMasks.posXNonAir() : null;
         long[] edgeNegX = borderMasks != null ? borderMasks.negXNonAir() : null;
         byte[] edgePosXRows = borderMasks != null ? borderMasks.posXNonAirRows() : null;
@@ -1410,6 +1720,7 @@ public final class VoxelGreedyMesher {
                 for (int y = 0; y < activeSizeY; y++) {
                     long edgeMask = (edgePosX != null && y < edgePosX.length) ? edgePosX[y] : 0L;
                     int rowBase = y * sizeZ;
+                    long rowOr = 0L;
                     for (int z = 0; z < sizeZ; z++) {
                         int idx = rowBase + z;
                         long wRow = waterBits[idx];
@@ -1422,13 +1733,16 @@ public final class VoxelGreedyMesher {
                             m &= ~posXEdgeBit;
                         }
                         visX[idx] = m;
-                        activeXMask |= m;
+                        rowOr |= m;
                     }
+                    visXRowMask[y] = rowOr;
+                    activeXMask |= rowOr;
                 }
             } else {
                 for (int y = 0; y < activeSizeY; y++) {
                     long edgeMask = (edgeNegX != null && y < edgeNegX.length) ? edgeNegX[y] : 0L;
                     int rowBase = y * sizeZ;
+                    long rowOr = 0L;
                     for (int z = 0; z < sizeZ; z++) {
                         int idx = rowBase + z;
                         long wRow = waterBits[idx];
@@ -1441,8 +1755,10 @@ public final class VoxelGreedyMesher {
                             m &= ~1L;
                         }
                         visX[idx] = m;
-                        activeXMask |= m;
+                        rowOr |= m;
                     }
+                    visXRowMask[y] = rowOr;
+                    activeXMask |= rowOr;
                 }
             }
 
@@ -1452,23 +1768,35 @@ public final class VoxelGreedyMesher {
                 long bit = 1L << x;
                 boolean isOuterEdgeX = (x == edgeX);
                 int lcx = crossChunkMerge ? 0 : clampChunkLocal((x * stride) >> 4);
-                boolean anyVisible = false;
+                int minY = activeSizeY;
+                int maxY = -1;
 
                 for (int y = 0; y < activeSizeY; y++) {
+                    if ((visXRowMask[y] & bit) == 0L) {
+                        continue;
+                    }
                     int worldYBase = minWorldY + y * stride;
                     int secIdx = crossChunkMerge ? 0 : clampSectionIndex((worldYBase - minBuildHeight) >> 4);
                     int yBase = y * planeStride;
                     int rowIdxBase = y * sizeZ;
                     int sliceRow = y * sizeZ;
+                    boolean aboveInBounds = y + 1 < activeSizeY;
+                    int aboveRowBase = (y + 1) * sizeZ;
 
                     for (int z = 0; z < sizeZ; z++) {
                         if ((visX[rowIdxBase + z] & bit) == 0L) {
                             continue;
                         }
                         int colIdx = z * sizeX + x;
-                        int topDrop = (topWaterCellY != null && topWaterCellY[colIdx] == y)
-                                ? (topWaterDrop[colIdx] & 0xFF)
-                                : 0;
+                        boolean hasAirAbove = !aboveInBounds || ((nonAirBits[aboveRowBase + z] & bit) == 0L);
+                        int topDrop = 0;
+                        if (stride > 1 && hasAirAbove) {
+                            if (precomputedWaterDrops != null) {
+                                topDrop = Math.max(0, precomputedWaterDrops[yBase + colIdx]);
+                            } else if (topWaterCellY != null && topWaterCellY[colIdx] == y) {
+                                topDrop = topWaterDrop[colIdx] & 0xFF;
+                            }
+                        }
                         if (isOuterEdgeX && topDrop > 0 && outerXRows != null) {
                             int neededRows = stride - topDrop;
                             int rowOff = y * sizeZ + z;
@@ -1477,26 +1805,26 @@ public final class VoxelGreedyMesher {
                             }
                         }
 
-                        int v = voxels[yBase + z * sizeX + x];
+                        int v = voxels[yBase + colIdx];
                         int blkId = VoxelSection.blockId(v);
                         int bioId = VoxelSection.biomeId(v);
                         int texLayer = matCache.texLayer(blkId, true, NORMAL_POS_Z);
                         int rawTint = matCache.tint(blkId, bioId, true, NORMAL_POS_Z);
-                        int tint = blend3x3Tint(waterRawTint, sizeX, x, z, rawTint);
+                        int tint = blend3x3Tint(waterRawTint, sizeX, sizeZ, x, z, rawTint);
                         int sky = VoxelSection.skyLight(v);
                         int blk = VoxelSection.blockLight(v);
                         int lcz = crossChunkMerge ? 0 : clampChunkLocal((z * stride) >> 4);
-                        int baseFlags = FLAG_WATER | (VoxelSection.isSkyExposed(v) ? FLAG_SKY_EXPOSED : 0);
 
                         int idx = sliceRow + z;
-                        scratch.meta[idx] = packSliceMeta(4, baseFlags, sky, blk, secIdx, lcx, lcz);
+                        scratch.meta[idx] = packSliceMeta(4, FLAG_WATER, sky, blk, secIdx, lcx, lcz);
                         scratch.tex[idx] = (texLayer & 0x7FF) | ((topDrop & 0xF) << 12);
                         scratch.tint[idx] = tint & 0xFFFFFF;
-                        anyVisible = true;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
                     }
                 }
-                if (anyVisible && !greedyEmitWaterXSide(
-                        scratch, sizeZ, activeSizeY, dir == 0, x, minWorldY, stride, emitter)) {
+                if (maxY >= minY && !greedyEmitWaterXSide(
+                        scratch, nonAirBits, sizeZ, activeSizeY, minY, maxY, dir == 0, x, minWorldY, stride, emitter)) {
                     return false;
                 }
             }
@@ -1540,7 +1868,8 @@ public final class VoxelGreedyMesher {
     private static boolean greedyEmitHoriz(
             MesherScratch scratch,
             int sizeX,
-            int sizeZ,
+            int minZ,
+            int maxZ,
             boolean isTop,
             int worldYBase,
             int stride,
@@ -1551,7 +1880,7 @@ public final class VoxelGreedyMesher {
         int[] sTex = scratch.tex;
         int[] sTint = scratch.tint;
 
-        for (int z = 0; z < sizeZ; z++) {
+        for (int z = minZ; z <= maxZ; z++) {
             int rowStart = z * sizeX;
             for (int x = 0; x < sizeX; x++) {
                 int startIdx = rowStart + x;
@@ -1573,7 +1902,7 @@ public final class VoxelGreedyMesher {
 
                 int h = 1;
                 outer:
-                while (z + h < sizeZ) {
+                while (z + h <= maxZ) {
                     int rowBase = (z + h) * sizeX + x;
                     for (int dx = 0; dx < w; dx++) {
                         int nIdx = rowBase + dx;
@@ -1600,10 +1929,6 @@ public final class VoxelGreedyMesher {
                 int rough = (tex >>> 12) & 0xF;
 
                 int flags = packFlags(baseFlags, texLayer, rough, sky, blk);
-                int rgba0 = packRgbaByte(tint, aoByte(ao4, 0));
-                int rgba1 = packRgbaByte(tint, aoByte(ao4, 1));
-                int rgba2 = packRgbaByte(tint, aoByte(ao4, 2));
-                int rgba3 = packRgbaByte(tint, aoByte(ao4, 3));
                 boolean flip = (aoIdx(ao4, 0) + aoIdx(ao4, 2)) > (aoIdx(ao4, 1) + aoIdx(ao4, 3));
 
                 int x0 = x * stride;
@@ -1612,9 +1937,9 @@ public final class VoxelGreedyMesher {
                 int sz = h * stride;
                 boolean ok = isTop
                         ? emitter.emitAoTopQuad(x0, faceY, z0, sx, sz, lcx, lcz, secIdx, normalIdx,
-                                rgba0, rgba1, rgba2, rgba3, flip, flags)
+                                tint, ao4, flip, flags, 0)
                         : emitter.emitAoBottomQuad(x0, faceY, z0, sx, sz, lcx, lcz, secIdx, normalIdx,
-                                rgba0, rgba1, rgba2, rgba3, flip, flags);
+                                tint, ao4, flip, flags);
                 if (!ok) {
                     return false;
                 }
@@ -1627,7 +1952,8 @@ public final class VoxelGreedyMesher {
     private static boolean greedyEmitWaterHoriz(
             MesherScratch scratch,
             int sizeX,
-            int sizeZ,
+            int minZ,
+            int maxZ,
             int worldYBase,
             int stride,
             Emitter emitter) {
@@ -1636,7 +1962,7 @@ public final class VoxelGreedyMesher {
         int[] sTex = scratch.tex;
         int[] sTint = scratch.tint;
 
-        for (int z = 0; z < sizeZ; z++) {
+        for (int z = minZ; z <= maxZ; z++) {
             int rowStart = z * sizeX;
             for (int x = 0; x < sizeX; x++) {
                 int startIdx = rowStart + x;
@@ -1658,7 +1984,7 @@ public final class VoxelGreedyMesher {
 
                 int h = 1;
                 outer:
-                while (z + h < sizeZ) {
+                while (z + h <= maxZ) {
                     int rowBase = (z + h) * sizeX + x;
                     for (int dx = 0; dx < w; dx++) {
                         int nIdx = rowBase + dx;
@@ -1686,10 +2012,9 @@ public final class VoxelGreedyMesher {
                 int exactFaceY = faceY - topDrop;
 
                 int flags = packFlags(baseFlags, texLayer, waterDepth, sky, blk);
-                int rgba = packRgbaByte(tint, 255);
                 if (!emitter.emitAoTopQuad(
                         x * stride, exactFaceY, z * stride, w * stride, h * stride,
-                        lcx, lcz, secIdx, NORMAL_POS_Y, rgba, rgba, rgba, rgba, false, flags)) {
+                        lcx, lcz, secIdx, NORMAL_POS_Y, tint, 0, false, flags, WATER_SUBBLOCK_DROP_16THS)) {
                     return false;
                 }
                 x += w - 1;
@@ -1700,8 +2025,12 @@ public final class VoxelGreedyMesher {
 
     private static boolean greedyEmitWaterZSide(
             MesherScratch scratch,
+            long[] nonAirBits,
             int sizeX,
-            int sizeY,
+            int sizeZ,
+            int activeSizeY,
+            int minY,
+            int maxY,
             boolean isPosZ,
             int sliceZ,
             int minWorldY,
@@ -1713,7 +2042,7 @@ public final class VoxelGreedyMesher {
         int[] sTex = scratch.tex;
         int[] sTint = scratch.tint;
 
-        for (int y = 0; y < sizeY; y++) {
+        for (int y = minY; y <= maxY; y++) {
             int rowStart = y * sizeX;
             for (int x = 0; x < sizeX; x++) {
                 int startIdx = rowStart + x;
@@ -1735,7 +2064,7 @@ public final class VoxelGreedyMesher {
 
                 int h = 1;
                 outer:
-                while (y + h < sizeY) {
+                while (y + h <= maxY) {
                     int rowBase = (y + h) * sizeX + x;
                     for (int dx = 0; dx < w; dx++) {
                         int nIdx = rowBase + dx;
@@ -1744,6 +2073,22 @@ public final class VoxelGreedyMesher {
                         }
                     }
                     h++;
+                }
+
+                // Determine exact top-row air exposure so submerged & bridge-covered water stays flush at 16/16
+                // while open-surface water (including caves/overhangs) drops 2/16 to match the +Y water quad
+                boolean topHasAirAbove;
+                if (y + h >= activeSizeY) {
+                    topHasAirAbove = true;
+                } else {
+                    long aboveRow = nonAirBits[(y + h) * sizeZ + sliceZ];
+                    topHasAirAbove = (aboveRow & (1L << x)) == 0L;
+                    for (int dx = 1; dx < w; dx++) {
+                        if (((aboveRow & (1L << (x + dx))) == 0L) != topHasAirAbove) {
+                            w = dx;
+                            break;
+                        }
+                    }
                 }
 
                 for (int dy = 0; dy < h; dy++) {
@@ -1762,16 +2107,16 @@ public final class VoxelGreedyMesher {
                 int topDrop = (tex >>> 12) & 0xF;
 
                 int flags = packFlags(baseFlags, texLayer, waterDepth, sky, blk);
-                int rgba = packRgbaByte(tint, 255);
                 int x0 = x * stride;
                 int x1 = x0 + w * stride;
                 int yLo = minWorldY + y * stride;
                 int yHi = Math.max(yLo + 1, (yLo + h * stride) - topDrop);
                 int xA = isPosZ ? x0 : x1;
                 int xB = isPosZ ? x1 : x0;
+                int subDrop = topHasAirAbove ? WATER_SUBBLOCK_DROP_16THS : 0;
 
                 if (!emitter.emitUniformSideQuad(
-                        xA, faceZ, xB, faceZ, yLo, yHi, lcx, lcz, secIdx, normalIdx, rgba, flags)) {
+                        xA, faceZ, xB, faceZ, yLo, yHi, lcx, lcz, secIdx, normalIdx, tint, flags, subDrop)) {
                     return false;
                 }
                 x += w - 1;
@@ -1782,8 +2127,11 @@ public final class VoxelGreedyMesher {
 
     private static boolean greedyEmitWaterXSide(
             MesherScratch scratch,
+            long[] nonAirBits,
             int sizeZ,
-            int sizeY,
+            int activeSizeY,
+            int minY,
+            int maxY,
             boolean isPosX,
             int sliceX,
             int minWorldY,
@@ -1794,8 +2142,9 @@ public final class VoxelGreedyMesher {
         int[] sMeta = scratch.meta;
         int[] sTex = scratch.tex;
         int[] sTint = scratch.tint;
+        long sliceXBit = 1L << sliceX;
 
-        for (int y = 0; y < sizeY; y++) {
+        for (int y = minY; y <= maxY; y++) {
             int rowStart = y * sizeZ;
             for (int z = 0; z < sizeZ; z++) {
                 int startIdx = rowStart + z;
@@ -1817,7 +2166,7 @@ public final class VoxelGreedyMesher {
 
                 int h = 1;
                 outer:
-                while (y + h < sizeY) {
+                while (y + h <= maxY) {
                     int rowBase = (y + h) * sizeZ + z;
                     for (int dz = 0; dz < w; dz++) {
                         int nIdx = rowBase + dz;
@@ -1826,6 +2175,20 @@ public final class VoxelGreedyMesher {
                         }
                     }
                     h++;
+                }
+
+                boolean topHasAirAbove;
+                if (y + h >= activeSizeY) {
+                    topHasAirAbove = true;
+                } else {
+                    int aboveRowBase = (y + h) * sizeZ;
+                    topHasAirAbove = (nonAirBits[aboveRowBase + z] & sliceXBit) == 0L;
+                    for (int dz = 1; dz < w; dz++) {
+                        if (((nonAirBits[aboveRowBase + z + dz] & sliceXBit) == 0L) != topHasAirAbove) {
+                            w = dz;
+                            break;
+                        }
+                    }
                 }
 
                 for (int dy = 0; dy < h; dy++) {
@@ -1844,16 +2207,16 @@ public final class VoxelGreedyMesher {
                 int topDrop = (tex >>> 12) & 0xF;
 
                 int flags = packFlags(baseFlags, texLayer, waterDepth, sky, blk);
-                int rgba = packRgbaByte(tint, 255);
                 int z0 = z * stride;
                 int z1 = z0 + w * stride;
                 int yLo = minWorldY + y * stride;
                 int yHi = Math.max(yLo + 1, (yLo + h * stride) - topDrop);
                 int zA = isPosX ? z1 : z0;
                 int zB = isPosX ? z0 : z1;
+                int subDrop = topHasAirAbove ? WATER_SUBBLOCK_DROP_16THS : 0;
 
                 if (!emitter.emitUniformSideQuad(
-                        faceX, zA, faceX, zB, yLo, yHi, lcx, lcz, secIdx, normalIdx, rgba, flags)) {
+                        faceX, zA, faceX, zB, yLo, yHi, lcx, lcz, secIdx, normalIdx, tint, flags, subDrop)) {
                     return false;
                 }
                 z += w - 1;
@@ -1865,7 +2228,8 @@ public final class VoxelGreedyMesher {
     private static boolean greedyEmitZSide(
             MesherScratch scratch,
             int sizeX,
-            int sizeY,
+            int minY,
+            int maxY,
             boolean isPosZ,
             int sliceZ,
             int minWorldY,
@@ -1877,7 +2241,7 @@ public final class VoxelGreedyMesher {
         int[] sTex = scratch.tex;
         int[] sTint = scratch.tint;
 
-        for (int y = 0; y < sizeY; y++) {
+        for (int y = minY; y <= maxY; y++) {
             int rowStart = y * sizeX;
             for (int x = 0; x < sizeX; x++) {
                 int startIdx = rowStart + x;
@@ -1899,7 +2263,7 @@ public final class VoxelGreedyMesher {
 
                 int h = 1;
                 outer:
-                while (y + h < sizeY) {
+                while (y + h <= maxY) {
                     int rowBase = (y + h) * sizeX + x;
                     for (int dx = 0; dx < w; dx++) {
                         int nIdx = rowBase + dx;
@@ -1926,10 +2290,6 @@ public final class VoxelGreedyMesher {
                 int rough = (tex >>> 12) & 0xF;
 
                 int flags = packFlags(baseFlags, texLayer, rough, sky, blk);
-                int rgba0 = packRgbaByte(tint, aoByte(ao4, 0));
-                int rgba1 = packRgbaByte(tint, aoByte(ao4, 1));
-                int rgba2 = packRgbaByte(tint, aoByte(ao4, 2));
-                int rgba3 = packRgbaByte(tint, aoByte(ao4, 3));
                 boolean flip = (aoIdx(ao4, 0) + aoIdx(ao4, 2)) > (aoIdx(ao4, 1) + aoIdx(ao4, 3));
 
                 int x0 = x * stride;
@@ -1941,7 +2301,7 @@ public final class VoxelGreedyMesher {
 
                 if (!emitter.emitAoSideQuad(
                         xA, faceZ, xB, faceZ, yLo, yHi,
-                        lcx, lcz, secIdx, normalIdx, rgba0, rgba1, rgba2, rgba3, flip, flags)) {
+                        lcx, lcz, secIdx, normalIdx, tint, ao4, flip, flags, 0)) {
                     return false;
                 }
                 x += w - 1;
@@ -1953,7 +2313,8 @@ public final class VoxelGreedyMesher {
     private static boolean greedyEmitXSide(
             MesherScratch scratch,
             int sizeZ,
-            int sizeY,
+            int minY,
+            int maxY,
             boolean isPosX,
             int sliceX,
             int minWorldY,
@@ -1965,7 +2326,7 @@ public final class VoxelGreedyMesher {
         int[] sTex = scratch.tex;
         int[] sTint = scratch.tint;
 
-        for (int y = 0; y < sizeY; y++) {
+        for (int y = minY; y <= maxY; y++) {
             int rowStart = y * sizeZ;
             for (int z = 0; z < sizeZ; z++) {
                 int startIdx = rowStart + z;
@@ -1987,7 +2348,7 @@ public final class VoxelGreedyMesher {
 
                 int h = 1;
                 outer:
-                while (y + h < sizeY) {
+                while (y + h <= maxY) {
                     int rowBase = (y + h) * sizeZ + z;
                     for (int dz = 0; dz < w; dz++) {
                         int nIdx = rowBase + dz;
@@ -2014,10 +2375,6 @@ public final class VoxelGreedyMesher {
                 int rough = (tex >>> 12) & 0xF;
 
                 int flags = packFlags(baseFlags, texLayer, rough, sky, blk);
-                int rgba0 = packRgbaByte(tint, aoByte(ao4, 0));
-                int rgba1 = packRgbaByte(tint, aoByte(ao4, 1));
-                int rgba2 = packRgbaByte(tint, aoByte(ao4, 2));
-                int rgba3 = packRgbaByte(tint, aoByte(ao4, 3));
                 boolean flip = (aoIdx(ao4, 0) + aoIdx(ao4, 2)) > (aoIdx(ao4, 1) + aoIdx(ao4, 3));
 
                 int z0 = z * stride;
@@ -2029,7 +2386,7 @@ public final class VoxelGreedyMesher {
 
                 if (!emitter.emitAoSideQuad(
                         faceX, zA, faceX, zB, yLo, yHi,
-                        lcx, lcz, secIdx, normalIdx, rgba0, rgba1, rgba2, rgba3, flip, flags)) {
+                        lcx, lcz, secIdx, normalIdx, tint, ao4, flip, flags, 0)) {
                     return false;
                 }
                 z += w - 1;
@@ -2038,58 +2395,12 @@ public final class VoxelGreedyMesher {
         return true;
     }
 
-    private static boolean isOpaqueBit(
-            long[] opaqueBits, int sizeX, int activeSizeY, int sizeZ, int x, int y, int z) {
-        return x >= 0 && x < sizeX && y >= 0 && y < activeSizeY && z >= 0 && z < sizeZ
-                && ((opaqueBits[y * sizeZ + z] & (1L << x)) != 0L);
-    }
-
-    private static int computeCornerAoHoriz(
-            long[] opaqueBits, int sizeX, int activeSizeY, int sizeZ,
-            int x, int ay, int z, int dx, int dz) {
-        if (ay < 0 || ay >= activeSizeY) {
-            return 0;
-        }
-        boolean s1 = isOpaqueBit(opaqueBits, sizeX, activeSizeY, sizeZ, x + dx, ay, z);
-        boolean s2 = isOpaqueBit(opaqueBits, sizeX, activeSizeY, sizeZ, x, ay, z + dz);
-        boolean c = isOpaqueBit(opaqueBits, sizeX, activeSizeY, sizeZ, x + dx, ay, z + dz);
-        return (s1 && s2) ? 3 : ((s1 ? 1 : 0) + (s2 ? 1 : 0) + (c ? 1 : 0));
-    }
-
-    private static int computeCornerAoZY(
-            long[] opaqueBits, int sizeX, int activeSizeY, int sizeZ,
-            int x, int y, int az, int dx, int dy) {
-        if (az < 0 || az >= sizeZ) {
-            return 0;
-        }
-        boolean s1 = isOpaqueBit(opaqueBits, sizeX, activeSizeY, sizeZ, x + dx, y, az);
-        boolean s2 = isOpaqueBit(opaqueBits, sizeX, activeSizeY, sizeZ, x, y + dy, az);
-        boolean c = isOpaqueBit(opaqueBits, sizeX, activeSizeY, sizeZ, x + dx, y + dy, az);
-        return (s1 && s2) ? 3 : ((s1 ? 1 : 0) + (s2 ? 1 : 0) + (c ? 1 : 0));
-    }
-
-    private static int computeCornerAoXY(
-            long[] opaqueBits, int sizeX, int activeSizeY, int sizeZ,
-            int ax, int y, int z, int dz, int dy) {
-        if (ax < 0 || ax >= sizeX) {
-            return 0;
-        }
-        boolean s1 = isOpaqueBit(opaqueBits, sizeX, activeSizeY, sizeZ, ax, y, z + dz);
-        boolean s2 = isOpaqueBit(opaqueBits, sizeX, activeSizeY, sizeZ, ax, y + dy, z);
-        boolean c = isOpaqueBit(opaqueBits, sizeX, activeSizeY, sizeZ, ax, y + dy, z + dz);
-        return (s1 && s2) ? 3 : ((s1 ? 1 : 0) + (s2 ? 1 : 0) + (c ? 1 : 0));
-    }
-
     private static int packAo4(int ao0, int ao1, int ao2, int ao3) {
         return (ao0 & 3) | ((ao1 & 3) << 2) | ((ao2 & 3) << 4) | ((ao3 & 3) << 6);
     }
 
     private static int aoIdx(int ao4, int corner) {
         return (ao4 >>> (corner * 2)) & 3;
-    }
-
-    private static int aoByte(int ao4, int corner) {
-        return AO_BYTE_CURVE[aoIdx(ao4, corner)];
     }
 
     /**
@@ -2133,38 +2444,17 @@ public final class VoxelGreedyMesher {
         return true;
     }
 
-    private static int remapVoxel(int voxel, int[] blockMap, int[] biomeMap) {
-        int srcBlock = VoxelSection.blockId(voxel);
-        if (srcBlock <= 0) {
-            return 0;
-        }
-        int dstBlock = srcBlock < blockMap.length ? blockMap[srcBlock] : 0;
-        if (dstBlock <= 0) {
-            return 0;
-        }
-        int srcBiome = VoxelSection.biomeId(voxel);
-        int dstBiome = srcBiome < biomeMap.length ? biomeMap[srcBiome] : 0;
-        return VoxelSection.pack(
-                dstBlock,
-                dstBiome,
-                VoxelSection.skyLight(voxel),
-                VoxelSection.blockLight(voxel),
-                VoxelSection.isWater(voxel),
-                VoxelSection.isSkyExposed(voxel),
-                VoxelSection.isFoliageOrSurface(voxel));
-    }
-
-    private static int blend3x3Tint(int[] tintGrid, int width, int cx, int cz, int fallbackRgb) {
+    private static int blend3x3Tint(int[] tintGrid, int sizeX, int sizeZ, int cx, int cz, int fallbackRgb) {
         int rSum = 0;
         int gSum = 0;
         int bSum = 0;
         int count = 0;
         int zMin = Math.max(0, cz - 1);
-        int zMax = Math.min(width - 1, cz + 1);
+        int zMax = Math.min(sizeZ - 1, cz + 1);
         int xMin = Math.max(0, cx - 1);
-        int xMax = Math.min(width - 1, cx + 1);
+        int xMax = Math.min(sizeX - 1, cx + 1);
         for (int nz = zMin; nz <= zMax; nz++) {
-            int rowBase = nz * width;
+            int rowBase = nz * sizeX;
             for (int nx = xMin; nx <= xMax; nx++) {
                 int rgb = tintGrid[rowBase + nx];
                 if (rgb >= 0) {
@@ -2196,18 +2486,8 @@ public final class VoxelGreedyMesher {
         return Math.max(min, Math.min(max, value));
     }
 
-    private static int packRgbaByte(int rgb, int alphaByte) {
-        int r = (rgb >>> 16) & 0xFF;
-        int g = (rgb >>> 8) & 0xFF;
-        int b = rgb & 0xFF;
-        int a = alphaByte & 0xFF;
-        return IS_LITTLE_ENDIAN
-                ? (r | (g << 8) | (b << 16) | (a << 24))
-                : ((r << 24) | (g << 16) | (b << 8) | a);
-    }
-
     /**
-     * Packs 12-byte vertex flags into 32 bits:
+     * Packs 16-byte quad descriptor Word 2 flags into 32 bits:
      * bits 0..10  : texLayer (0..2047)
      * bits 11..15 : sectionYIndex (0..31)
      * bits 16..20 : extra (roughness 0..15 or waterDepth 1..31)
@@ -2215,6 +2495,7 @@ public final class VoxelGreedyMesher {
      * bits 25..28 : blockLight (0..15)
      * bit  29     : isWater
      * bit  30     : isGrassSide
+     * bit  31     : isFoliage
      */
     private static int packFlags(int baseFlags, int texLayer, int extra5, int skyLight, int blockLight) {
         return (texLayer & 0x7FF)
@@ -2222,36 +2503,46 @@ public final class VoxelGreedyMesher {
                 | ((skyLight & 0xF) << 21)
                 | ((blockLight & 0xF) << 25)
                 | (((baseFlags & FLAG_WATER) != 0 ? 1 : 0) << 29)
-                | (((baseFlags & FLAG_GRASS_SIDE) != 0 ? 1 : 0) << 30);
+                | (((baseFlags & FLAG_GRASS_SIDE) != 0 ? 1 : 0) << 30)
+                | (((baseFlags & FLAG_FOLIAGE) != 0 ? 1 : 0) << 31);
     }
 
     private static final class TileMaterialCache {
-        private final String[] blockKeys;
-        private final String[] biomeKeys;
-        private final ColorResolver resolver;
-        private final int[] texLayers;
-        private final int[] roughness;
-        private final int[] grassSide;
-        private final int[] tintCache;
-        private final int biomeCount;
+        private String[] blockKeys;
+        private String[] biomeKeys;
+        private ColorResolver resolver;
+        private int[] texLayers = new int[256 * 6];
+        private int[] roughness = new int[256 * 6];
+        private int[] grassSide = new int[256];
+        private int[] foliageFlags = new int[256];
+        private final Int2IntOpenHashMap tintCache = new Int2IntOpenHashMap(256);
 
-        TileMaterialCache(CanonicalPalette blocks, CanonicalPalette biomes, ColorResolver resolver) {
-            this.blockKeys = blocks.snapshotKeys().toArray(String[]::new);
-            this.biomeKeys = biomes.snapshotKeys().toArray(String[]::new);
+        TileMaterialCache() {
+            this.tintCache.defaultReturnValue(-1);
+        }
+
+        void reset(CanonicalPalette blocks, CanonicalPalette biomes, ColorResolver resolver) {
+            this.blockKeys = blocks.snapshotKeysArray();
+            this.biomeKeys = biomes.snapshotKeysArray();
             this.resolver = resolver;
-            this.biomeCount = Math.max(1, biomeKeys.length);
 
-            int slots = Math.max(1, blockKeys.length) * 6; // 3 face groups * 2 (opaque/water)
-            this.texLayers = new int[slots];
-            this.roughness = new int[slots];
-            this.grassSide = new int[Math.max(1, blockKeys.length)];
-            Arrays.fill(this.texLayers, -1);
-            Arrays.fill(this.roughness, -1);
-            Arrays.fill(this.grassSide, -1);
-
-            int tintCap = Math.min(65536, slots * biomeCount);
-            this.tintCache = new int[tintCap];
-            Arrays.fill(this.tintCache, -1);
+            int blockCount = Math.max(1, blockKeys.length);
+            int slots = blockCount * 6; // 3 face groups * 2 (opaque/water)
+            if (texLayers.length < slots) {
+                int cap = Math.max(slots, texLayers.length * 2);
+                texLayers = new int[cap];
+                roughness = new int[cap];
+            }
+            if (grassSide.length < blockCount) {
+                int cap = Math.max(blockCount, grassSide.length * 2);
+                grassSide = new int[cap];
+                foliageFlags = new int[cap];
+            }
+            Arrays.fill(texLayers, 0, slots, -1);
+            Arrays.fill(roughness, 0, slots, -1);
+            Arrays.fill(grassSide, 0, blockCount, -1);
+            Arrays.fill(foliageFlags, 0, blockCount, -1);
+            tintCache.clear();
         }
 
         private static int faceGroup(int normalIdx) {
@@ -2296,17 +2587,27 @@ public final class VoxelGreedyMesher {
             return cached == 1;
         }
 
+        boolean foliage(int blockId) {
+            int b = (blockId >= 0 && blockId < blockKeys.length) ? blockId : 0;
+            int cached = foliageFlags[b];
+            if (cached < 0) {
+                cached = resolver.isFoliage(blockKeys[b]) ? 1 : 0;
+                foliageFlags[b] = cached;
+            }
+            return cached == 1;
+        }
+
         int tint(int blockId, int biomeId, boolean isWater, int normalIdx) {
             int b = (blockId >= 0 && blockId < blockKeys.length) ? blockId : 0;
             int bio = (biomeId >= 0 && biomeId < biomeKeys.length) ? biomeId : 0;
-            int slot = ((bio * blockKeys.length + b) * 3 + faceGroup(normalIdx)) * 2 + (isWater ? 1 : 0);
-            if (slot < tintCache.length) {
-                int cached = tintCache[slot];
+            if (b < 32768 && bio < 1024) {
+                int key = (bio << 18) | (b << 3) | (faceGroup(normalIdx) << 1) | (isWater ? 1 : 0);
+                int cached = tintCache.get(key);
                 if (cached >= 0) {
                     return cached;
                 }
                 int resolved = resolver.resolveVertexTintRgb(blockKeys[b], biomeKeys[bio], isWater, normalIdx) & 0xFFFFFF;
-                tintCache[slot] = resolved;
+                tintCache.put(key, resolved);
                 return resolved;
             }
             return resolver.resolveVertexTintRgb(blockKeys[b], biomeKeys[bio], isWater, normalIdx) & 0xFFFFFF;
@@ -2321,9 +2622,11 @@ public final class VoxelGreedyMesher {
         int[] tex = new int[4096];
         int[] tint = new int[4096];
         boolean metaDirty;
+        boolean hasAnyWater;
 
         long[] opaqueBits = new long[4096];
         long[] visX = new long[4096];
+        long[] visXRowMask = new long[512];
         long[] waterBits = new long[4096];
         long[] nonAirBits = new long[4096];
 
@@ -2335,6 +2638,13 @@ public final class VoxelGreedyMesher {
         final int[] secUnpack1x = new int[VoxelSection.VOLUME];
         final int[] secCoarseOut = new int[8 * 8 * 8];
         final byte[] secCoarseDrops = new byte[8 * 8 * 8];
+        final TileMaterialCache materialCache = new TileMaterialCache();
+
+        TileMaterialCache prepareMaterialCache(
+                CanonicalPalette blocks, CanonicalPalette biomes, ColorResolver resolver) {
+            materialCache.reset(blocks, biomes, resolver);
+            return materialCache;
+        }
 
         void ensureSliceCapacity(int needed) {
             if (meta.length < needed) {
@@ -2362,6 +2672,13 @@ public final class VoxelGreedyMesher {
                 visX = new long[Math.max(needed, visX.length * 2)];
             }
             return visX;
+        }
+
+        long[] ensureVisXRowMask(int needed) {
+            if (visXRowMask.length < needed) {
+                visXRowMask = new long[Math.max(needed, visXRowMask.length * 2)];
+            }
+            return visXRowMask;
         }
 
         long[] ensureWaterBits(int needed) {
@@ -2415,20 +2732,20 @@ public final class VoxelGreedyMesher {
     }
 
     private static final class Emitter {
-        private final ByteBuffer vOut;
+        private final ByteBuffer qOut;
         private final ByteBuffer iOut;
-        private final boolean nativeOrder;
         private final int minBuildHeight;
+        private final int strideLog2Bits;
         private int vertexCount;
         private int indexCount;
         private int minWorldY = Integer.MAX_VALUE;
         private int maxWorldY = Integer.MIN_VALUE;
 
-        private Emitter(ByteBuffer vOut, ByteBuffer iOut, int minBuildHeight) {
-            this.vOut = vOut;
+        private Emitter(ByteBuffer qOut, ByteBuffer iOut, int minBuildHeight, int strideLog2) {
+            this.qOut = qOut;
             this.iOut = iOut;
-            this.nativeOrder = vOut.order() == ByteOrder.nativeOrder();
             this.minBuildHeight = minBuildHeight;
+            this.strideLog2Bits = (strideLog2 & 0x7) << 19;
         }
 
         private int indexCount() {
@@ -2440,113 +2757,112 @@ public final class VoxelGreedyMesher {
         }
 
         private boolean hasSpaceForQuad() {
-            return vOut.remaining() >= VERTEX_STRIDE_BYTES * 4
+            return qOut.remaining() >= QUAD_STRIDE_BYTES
                     && (iOut == null || iOut.remaining() >= 6 * Integer.BYTES);
         }
 
         private boolean emitAoTopQuad(
                 int x, int y, int z, int sx, int sz,
                 int lcx, int lcz, int secIdx, int normalIdx,
-                int rgba0, int rgba1, int rgba2, int rgba3,
-                boolean flipDiagonal, int flags) {
+                int rgb24, int ao4, boolean flipDiagonal, int flags, int waterDropSub) {
             if (!hasSpaceForQuad()) {
                 return false;
             }
             if (y < minWorldY) minWorldY = y;
             if (y > maxWorldY) maxWorldY = y;
-            int attrBits = packHighAttr(lcx, lcz, normalIdx, (flags & (1 << 30)) != 0);
-            int fullFlags = flags | ((secIdx & 0x1F) << 11);
-            int base = vertexCount;
-            // Rotate vertex order by 1 for flipped AO diagonal so EVERY quad uses the exact same static (0,1,2,0,2,3) IBO!
-            if (flipDiagonal) {
-                putVertex(x, y, z + sz, attrBits, rgba1, fullFlags);
-                putVertex(x + sx, y, z + sz, attrBits, rgba2, fullFlags);
-                putVertex(x + sx, y, z, attrBits, rgba3, fullFlags);
-                putVertex(x, y, z, attrBits, rgba0, fullFlags);
-            } else {
-                putVertex(x, y, z, attrBits, rgba0, fullFlags);
-                putVertex(x, y, z + sz, attrBits, rgba1, fullFlags);
-                putVertex(x + sx, y, z + sz, attrBits, rgba2, fullFlags);
-                putVertex(x + sx, y, z, attrBits, rgba3, fullFlags);
-            }
-            putQuadIndices(base);
+            putQuadDescriptor(x, y, z, sx, sz, lcx, lcz, secIdx, normalIdx, rgb24, ao4, flipDiagonal, flags, waterDropSub);
             return true;
         }
 
         private boolean emitAoBottomQuad(
                 int x, int y, int z, int sx, int sz,
                 int lcx, int lcz, int secIdx, int normalIdx,
-                int rgba0, int rgba1, int rgba2, int rgba3,
-                boolean flipDiagonal, int flags) {
+                int rgb24, int ao4, boolean flipDiagonal, int flags) {
             if (!hasSpaceForQuad()) {
                 return false;
             }
             if (y < minWorldY) minWorldY = y;
             if (y > maxWorldY) maxWorldY = y;
-            int attrBits = packHighAttr(lcx, lcz, normalIdx, (flags & (1 << 30)) != 0);
-            int fullFlags = flags | ((secIdx & 0x1F) << 11);
-            int base = vertexCount;
-            if (flipDiagonal) {
-                putVertex(x + sx, y, z, attrBits, rgba1, fullFlags);
-                putVertex(x + sx, y, z + sz, attrBits, rgba2, fullFlags);
-                putVertex(x, y, z + sz, attrBits, rgba3, fullFlags);
-                putVertex(x, y, z, attrBits, rgba0, fullFlags);
-            } else {
-                putVertex(x, y, z, attrBits, rgba0, fullFlags);
-                putVertex(x + sx, y, z, attrBits, rgba1, fullFlags);
-                putVertex(x + sx, y, z + sz, attrBits, rgba2, fullFlags);
-                putVertex(x, y, z + sz, attrBits, rgba3, fullFlags);
-            }
-            putQuadIndices(base);
+            putQuadDescriptor(x, y, z, sx, sz, lcx, lcz, secIdx, normalIdx, rgb24, ao4, flipDiagonal, flags, 0);
             return true;
         }
 
         private boolean emitAoSideQuad(
                 int xA, int zA, int xB, int zB, int yLo, int yHi,
                 int lcx, int lcz, int secIdx, int normalIdx,
-                int rgba0, int rgba1, int rgba2, int rgba3,
-                boolean flipDiagonal, int flags) {
-            if (!hasSpaceForQuad()) {
-                return false;
+                int rgb24, int ao4, boolean flipDiagonal, int flags, int waterDropSub) {
+            int anchorX = Math.min(xA, xB);
+            int anchorZ = Math.min(zA, zB);
+            int spanU = Math.max(Math.abs(xB - xA), Math.abs(zB - zA));
+            int totalH = yHi - yLo;
+            if (spanU <= 0 || totalH <= 0) {
+                return true;
             }
             if (yLo < minWorldY) minWorldY = yLo;
             if (yHi > maxWorldY) maxWorldY = yHi;
-            int attrBits = packHighAttr(lcx, lcz, normalIdx, (flags & (1 << 30)) != 0);
-            int fullFlags = flags | ((secIdx & 0x1F) << 11);
-            int base = vertexCount;
-            if (flipDiagonal) {
-                putVertex(xA, yLo, zA, attrBits, rgba1, fullFlags);
-                putVertex(xB, yLo, zB, attrBits, rgba2, fullFlags);
-                putVertex(xB, yHi, zB, attrBits, rgba3, fullFlags);
-                putVertex(xA, yHi, zA, attrBits, rgba0, fullFlags);
-            } else {
-                putVertex(xA, yHi, zA, attrBits, rgba0, fullFlags);
-                putVertex(xA, yLo, zA, attrBits, rgba1, fullFlags);
-                putVertex(xB, yLo, zB, attrBits, rgba2, fullFlags);
-                putVertex(xB, yHi, zB, attrBits, rgba3, fullFlags);
+
+            // Split rare >256-block sheer vertical cliffs so spanV-1 always fits in 8 bits (1..256)
+            int curY = yLo;
+            while (curY < yHi) {
+                if (!hasSpaceForQuad()) {
+                    return false;
+                }
+                int segH = Math.min(256, yHi - curY);
+                int segDrop = (curY + segH == yHi) ? waterDropSub : 0;
+                putQuadDescriptor(
+                        anchorX, curY, anchorZ, spanU, segH,
+                        lcx, lcz, secIdx, normalIdx, rgb24, ao4, flipDiagonal, flags, segDrop);
+                curY += segH;
             }
-            putQuadIndices(base);
             return true;
         }
 
         private boolean emitUniformSideQuad(
                 int xA, int zA, int xB, int zB, int yLo, int yHi,
                 int lcx, int lcz, int secIdx, int normalIdx,
-                int rgba, int flags) {
+                int rgb24, int flags, int waterDropSub) {
             return emitAoSideQuad(xA, zA, xB, zB, yLo, yHi, lcx, lcz, secIdx, normalIdx,
-                    rgba, rgba, rgba, rgba, false, flags);
+                    rgb24, 0, false, flags, waterDropSub);
         }
 
-        private void putVertex(int x, int worldY, int z, int highAttrBits, int packedColorAo, int fullFlags) {
+        /**
+         * Emits one 16-byte {@code uvec4} quad descriptor (4 bytes/vertex, 16-byte GPU cache-line aligned):
+         * <ul>
+         *   <li>word0: x[0..6] | z[7..13] | shiftedY[14..23] | lcx[24..25] | lcz[26..27] | normal[28..30] | aoFlip[31]</li>
+         *   <li>word1: rgb24[0..23] (0xRRGGBB) | ao0[24..25] | ao1[26..27] | ao2[28..29] | ao3[30..31]</li>
+         *   <li>word2: texLayer[0..10] | secIdx[11..15] | extra5[16..20] | sky[21..24] | block[25..28] | isWater[29] | isGrassSide[30] | isFoliage[31]</li>
+         *   <li>word3: (spanU-1)[0..6] | (spanV-1)[7..14] | waterDropSub[15..18]</li>
+         * </ul>
+         */
+        private void putQuadDescriptor(
+                int x, int worldY, int z, int spanU, int spanV,
+                int lcx, int lcz, int secIdx, int normalIdx,
+                int rgb24, int ao4, boolean flipDiagonal, int flags, int waterDropSub) {
             int shiftedY = clampInt(worldY - minBuildHeight, 0, 1023);
-            int posAttr = (x & 0x7F) | ((z & 0x7F) << 7) | (shiftedY << 14) | highAttrBits;
-            int colorWord = nativeOrder ? packedColorAo : Integer.reverseBytes(packedColorAo);
-            int pos = vOut.position();
-            vOut.putInt(pos, posAttr);
-            vOut.putInt(pos + 4, colorWord);
-            vOut.putInt(pos + 8, fullFlags);
-            vOut.position(pos + VERTEX_STRIDE_BYTES);
-            vertexCount++;
+            int word0 = (x & 0x7F)
+                    | ((z & 0x7F) << 7)
+                    | (shiftedY << 14)
+                    | ((lcx & 0x3) << 24)
+                    | ((lcz & 0x3) << 26)
+                    | ((normalIdx & 0x7) << 28)
+                    | (flipDiagonal ? (1 << 31) : 0);
+            int word1 = (rgb24 & 0x00FFFFFF) | ((ao4 & 0xFF) << 24);
+            int word2 = flags | ((secIdx & 0x1F) << 11);
+            int word3 = ((spanU - 1) & 0x7F)
+                    | (((spanV - 1) & 0xFF) << 7)
+                    | ((waterDropSub & 0xF) << 15)
+                    | strideLog2Bits;
+
+            int pos = qOut.position();
+            qOut.putInt(pos, word0);
+            qOut.putInt(pos + 4, word1);
+            qOut.putInt(pos + 8, word2);
+            qOut.putInt(pos + 12, word3);
+            qOut.position(pos + QUAD_STRIDE_BYTES);
+
+            int base = vertexCount;
+            vertexCount += 4;
+            putQuadIndices(base);
         }
 
         private void putQuadIndices(int base) {
@@ -2561,22 +2877,18 @@ public final class VoxelGreedyMesher {
             indexCount += 6;
         }
 
-        private static int packHighAttr(int localChunkX, int localChunkZ, int normalIdx, boolean isGrassSide) {
-            return ((localChunkX & 0x3) << 24)
-                    | ((localChunkZ & 0x3) << 26)
-                    | ((normalIdx & 0x7) << 28)
-                    | (isGrassSide ? (1 << 31) : 0);
-        }
-
-        private MeshResult successResult(int opaqueIndexCount, int[] opaqueDirQuads, int[] waterDirQuads) {
+        private MeshResult successResult(
+                int opaqueIndexCount, int solidHorizonY, int[] opaqueDirQuads, int[] waterDirQuads) {
             int minY = (minWorldY <= maxWorldY) ? minWorldY : minBuildHeight;
             int maxY = (minWorldY <= maxWorldY) ? maxWorldY : minBuildHeight;
-            return new MeshResult(vertexCount, indexCount, opaqueIndexCount, false, minY, maxY, opaqueDirQuads, waterDirQuads);
+            return new MeshResult(
+                    vertexCount, indexCount, opaqueIndexCount, false,
+                    minY, maxY, solidHorizonY, opaqueDirQuads, waterDirQuads);
         }
 
         private MeshResult overflowResult(int opaqueIndexCount) {
             return new MeshResult(vertexCount, indexCount, opaqueIndexCount, true,
-                    minBuildHeight, minBuildHeight, EMPTY_OPAQUE_BUCKETS, EMPTY_WATER_BUCKETS);
+                    minBuildHeight, minBuildHeight, Integer.MIN_VALUE, EMPTY_OPAQUE_BUCKETS, EMPTY_WATER_BUCKETS);
         }
     }
 }

@@ -10,7 +10,9 @@ import com.disareus.vovklod.render.memory.DirectStagingPool;
 import com.disareus.vovklod.render.memory.TileVramCache;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
@@ -29,8 +31,43 @@ import java.util.function.Supplier;
  * Coordinates {@code 4x4}-chunk 3D voxel tile states, nearest-first scheduling, {@code +-4} hysteresis, and bounded uploads.
  */
 public final class LodTileMeshCoordinator implements AutoCloseable {
-    public static final int MAX_UPLOADS_PER_FRAME = 8;
-    public static final int MAX_IN_FLIGHT_BUILDS = 8;
+    public static final int MAX_UPLOADS_PER_FRAME = 16;
+    public static final int MAX_IN_FLIGHT_BUILDS = 12;
+    public static final int STARTUP_MAX_UPLOADS_PER_FRAME = 32;
+    public static final int STARTUP_PREBUILT_BLAST_PER_FRAME = 128;
+    public static final int STARTUP_MAX_IN_FLIGHT_BUILDS = 16;
+    private static final long STARTUP_BURST_DURATION_NANOS = 4_500_000_000L;
+
+    /**
+     * Compact 12-byte vertex mesh pre-built on startup worker threads during world load, ready for Frame-1 GPU blast.
+     */
+    public record PrebuiltTileMesh(
+            int tileX,
+            int tileZ,
+            int stride,
+            byte[] vertexBytes,
+            int indexCount,
+            int opaqueIndexCount,
+            int minWorldY,
+            int maxWorldY,
+            int solidHorizonY,
+            int[] opaqueDirQuads,
+            int[] waterDirQuads) {
+        public PrebuiltTileMesh(
+                int tileX,
+                int tileZ,
+                int stride,
+                byte[] vertexBytes,
+                int indexCount,
+                int opaqueIndexCount,
+                int minWorldY,
+                int maxWorldY,
+                int[] opaqueDirQuads,
+                int[] waterDirQuads) {
+            this(tileX, tileZ, stride, vertexBytes, indexCount, opaqueIndexCount,
+                    minWorldY, maxWorldY, Integer.MIN_VALUE, opaqueDirQuads, waterDirQuads);
+        }
+    }
 
     public enum TileState {
         UNLOADED,
@@ -98,6 +135,23 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
                 int[] waterDirQuads);
     }
 
+    @FunctionalInterface
+    public interface HorizonUploadTryConsumer {
+        boolean tryAccept(
+                int tileX,
+                int tileZ,
+                int stride,
+                ByteBuffer quadData,
+                ByteBuffer indexData,
+                int indexCount,
+                int opaqueIndexCount,
+                int minWorldY,
+                int maxWorldY,
+                int solidHorizonY,
+                int[] opaqueDirQuads,
+                int[] waterDirQuads);
+    }
+
     public record TileCoord(int tileX, int tileZ) {
     }
 
@@ -126,6 +180,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             int opaqueIndexCount,
             int minWorldY,
             int maxWorldY,
+            int solidHorizonY,
             int[] opaqueDirQuads,
             int[] waterDirQuads) {
     }
@@ -140,10 +195,13 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
     private final ConcurrentHashMap<Long, TileRecord> tiles = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<Long> dirtyPriorityQueue = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<CompletedUpload> completedUploads = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<PrebuiltTileMesh> prebuiltUploads = new ConcurrentLinkedQueue<>();
+    private ByteBuffer prebuiltDirectScratch;
     private final AtomicLong epoch = new AtomicLong(1L);
     private final AtomicLong jobCounter = new AtomicLong(1L);
     private final AtomicInteger inFlightBuilds = new AtomicInteger(0);
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private volatile long startupBurstUntilNs;
 
     public LodTileMeshCoordinator(
             ChunkLoader chunkLoader,
@@ -187,11 +245,159 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
     }
 
     public int pendingUploadCount() {
-        return completedUploads.size();
+        return completedUploads.size() + prebuiltUploads.size();
+    }
+
+    /**
+     * Ingests pre-meshed startup tiles built during the world-loading screen so Frame 1 can blast them directly into VRAM.
+     */
+    public void ingestPrebuiltMeshes(Collection<PrebuiltTileMesh> meshes) {
+        if (closed.get() || meshes == null || meshes.isEmpty()) {
+            return;
+        }
+        for (PrebuiltTileMesh mesh : meshes) {
+            if (mesh == null || mesh.vertexBytes() == null || mesh.vertexBytes().length == 0 || mesh.indexCount() <= 0) {
+                continue;
+            }
+            long key = TileVramCache.packTileKey(mesh.tileX(), mesh.tileZ());
+            TileRecord rec = tiles.computeIfAbsent(key, k -> new TileRecord());
+            synchronized (rec) {
+                if (rec.state == TileState.UNLOADED) {
+                    rec.state = TileState.READY;
+                    rec.stride = mesh.stride();
+                    rec.generation = jobCounter.incrementAndGet();
+                    prebuiltUploads.add(mesh);
+                }
+            }
+        }
+    }
+
+    /**
+     * Drains up to {@code maxPerFrame} pre-built startup meshes directly to the GPU arena (zero worker/staging contention).
+     */
+    public int drainPrebuiltUploads(int maxPerFrame, DirectionalUploadTryConsumer consumer) {
+        Objects.requireNonNull(consumer, "consumer");
+        return drainPrebuiltUploadsHorizon(maxPerFrame,
+                (tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, minY, maxY, horizonY, opaqueDirs, waterDirs) ->
+                        consumer.tryAccept(tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, minY, maxY, opaqueDirs, waterDirs));
+    }
+
+    public int drainPrebuiltUploadsHorizon(int maxPerFrame, HorizonUploadTryConsumer consumer) {
+        if (closed.get() || prebuiltUploads.isEmpty()) {
+            return 0;
+        }
+        Objects.requireNonNull(consumer, "consumer");
+        int limit = Math.max(1, maxPerFrame);
+        int uploaded = 0;
+
+        ByteBuffer scratch = this.prebuiltDirectScratch;
+        while (uploaded < limit) {
+            PrebuiltTileMesh mesh = prebuiltUploads.poll();
+            if (mesh == null) {
+                break;
+            }
+            byte[] bytes = mesh.vertexBytes();
+            if (scratch == null || scratch.capacity() < bytes.length) {
+                int newCap = Math.max(256 * 1024, Integer.highestOneBit(bytes.length) << 1);
+                scratch = ByteBuffer.allocateDirect(newCap).order(ByteOrder.nativeOrder());
+                this.prebuiltDirectScratch = scratch;
+            }
+            scratch.clear();
+            scratch.put(bytes);
+            scratch.flip();
+
+            boolean accepted = consumer.tryAccept(
+                    mesh.tileX(),
+                    mesh.tileZ(),
+                    mesh.stride(),
+                    scratch,
+                    null,
+                    mesh.indexCount(),
+                    mesh.opaqueIndexCount(),
+                    mesh.minWorldY(),
+                    mesh.maxWorldY(),
+                    mesh.solidHorizonY(),
+                    mesh.opaqueDirQuads(),
+                    mesh.waterDirQuads());
+            if (accepted) {
+                uploaded++;
+            } else {
+                markTileDirty(mesh.tileX(), mesh.tileZ());
+            }
+        }
+        if (prebuiltUploads.isEmpty()) {
+            this.prebuiltDirectScratch = null; // Release temporary direct upload scratch as soon as Frame-1 blast finishes
+        }
+        return uploaded;
     }
 
     public int inFlightCount() {
         return inFlightBuilds.get();
+    }
+
+    /**
+     * Activates a short startup burst window so pre-warmed base-horizon tiles mesh and upload to VRAM within frames of world join.
+     */
+    public void beginStartupBurst() {
+        this.startupBurstUntilNs = System.nanoTime() + STARTUP_BURST_DURATION_NANOS;
+    }
+
+    public boolean isStartupBurstActive() {
+        long until = this.startupBurstUntilNs;
+        return until != 0L && System.nanoTime() < until;
+    }
+
+    public int activeMaxInFlightBuilds() {
+        return isStartupBurstActive() ? STARTUP_MAX_IN_FLIGHT_BUILDS : MAX_IN_FLIGHT_BUILDS;
+    }
+
+    public int activeMaxUploadsPerFrame() {
+        return isStartupBurstActive() ? STARTUP_MAX_UPLOADS_PER_FRAME : MAX_UPLOADS_PER_FRAME;
+    }
+
+    /**
+     * Eagerly schedules nearest-first base-horizon tiles for meshing (called on world entry while loading screen finishes).
+     */
+    public int scheduleStartupRing(int camChunkX, int camChunkZ, int radiusChunks, int minBuildHeight) {
+        int maxInFlight = activeMaxInFlightBuilds();
+        if (closed.get() || inFlightBuilds.get() >= maxInFlight || radiusChunks <= 0) {
+            return 0;
+        }
+        int side = VoxelGreedyMesher.TILE_CHUNK_SIDE;
+        int camTileX = Math.floorDiv(camChunkX, side);
+        int camTileZ = Math.floorDiv(camChunkZ, side);
+        int maxTileR = Math.floorDiv(radiusChunks + side - 1, side);
+        int dispatched = 0;
+
+        for (int r = 0; r <= maxTileR && inFlightBuilds.get() < maxInFlight; r++) {
+            if (r == 0) {
+                if (tryScheduleTile(camTileX, camTileZ, camChunkX, camChunkZ, minBuildHeight, false)) {
+                    dispatched++;
+                }
+                continue;
+            }
+            for (int dx = -r; dx <= r && inFlightBuilds.get() < maxInFlight; dx++) {
+                if (tryScheduleTile(camTileX + dx, camTileZ - r, camChunkX, camChunkZ, minBuildHeight, false)) {
+                    dispatched++;
+                }
+            }
+            for (int dz = -r + 1; dz <= r && inFlightBuilds.get() < maxInFlight; dz++) {
+                if (tryScheduleTile(camTileX + r, camTileZ + dz, camChunkX, camChunkZ, minBuildHeight, false)) {
+                    dispatched++;
+                }
+            }
+            for (int dx = r - 1; dx >= -r && inFlightBuilds.get() < maxInFlight; dx--) {
+                if (tryScheduleTile(camTileX + dx, camTileZ + r, camChunkX, camChunkZ, minBuildHeight, false)) {
+                    dispatched++;
+                }
+            }
+            for (int dz = r - 1; dz >= -r + 1 && inFlightBuilds.get() < maxInFlight; dz--) {
+                if (tryScheduleTile(camTileX - r, camTileZ + dz, camChunkX, camChunkZ, minBuildHeight, false)) {
+                    dispatched++;
+                }
+            }
+        }
+        return dispatched;
     }
 
     /**
@@ -206,7 +412,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             int camChunkZ,
             int minBuildHeight,
             boolean dirtyOnly) {
-        if (closed.get() || inFlightBuilds.get() >= MAX_IN_FLIGHT_BUILDS) {
+        if (closed.get() || inFlightBuilds.get() >= activeMaxInFlightBuilds()) {
             return false;
         }
         long invalidationEpoch = epoch.get();
@@ -231,7 +437,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
                     || rec.state == TileState.DIRTY
                     || (!dirtyOnly && rec.state == TileState.READY && rec.stride != targetStride)) {
                 rec.state = TileState.MESHING;
-                rec.stride = targetStride;
+                // Keep existing rec.stride intact until mesh succeeds so markEmptyReadyIfCurrent preserves coarse startup stride!
                 rec.queuedDirty = false;
                 jobGeneration = jobCounter.incrementAndGet();
                 rec.generation = jobGeneration;
@@ -243,7 +449,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
 
         if (shouldDispatch) {
             inFlightBuilds.incrementAndGet();
-            dispatchTileBuild(tileX, tileZ, targetStride, minBuildHeight, rec, jobGeneration, invalidationEpoch);
+            dispatchTileBuild(key, tileX, tileZ, targetStride, minBuildHeight, rec, jobGeneration, invalidationEpoch);
             return true;
         }
         return false;
@@ -295,7 +501,10 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
 
     public void markTileDirty(int tileX, int tileZ) {
         long key = TileVramCache.packTileKey(tileX, tileZ);
-        TileRecord rec = tiles.computeIfAbsent(key, k -> new TileRecord());
+        TileRecord rec = tiles.get(key);
+        if (rec == null) {
+            return;
+        }
         boolean enqueued = false;
         synchronized (rec) {
             if (rec.state != TileState.UNLOADED) {
@@ -315,11 +524,14 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
      * and periodically trims very distant non-meshing tile metadata to keep heap memory flat on long flights.
      */
     public void scheduleDirtyQueue(int camChunkX, int camChunkZ, int lodRenderDistanceChunks, int minBuildHeight) {
-        if (closed.get() || inFlightBuilds.get() >= MAX_IN_FLIGHT_BUILDS) {
+        int maxInFlight = activeMaxInFlightBuilds();
+        if (closed.get() || inFlightBuilds.get() >= maxInFlight) {
             return;
         }
+        long invalidationEpoch = epoch.get();
+        LodBlockQuality quality = qualitySupplier.get();
         int scans = 0;
-        while (!closed.get() && inFlightBuilds.get() < MAX_IN_FLIGHT_BUILDS && scans < 128) {
+        while (!closed.get() && inFlightBuilds.get() < maxInFlight && scans < 128) {
             Long keyObj = dirtyPriorityQueue.poll();
             if (keyObj == null) {
                 break;
@@ -327,17 +539,29 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             scans++;
             long key = keyObj;
             TileRecord rec = tiles.get(key);
-            if (rec != null) {
-                synchronized (rec) {
-                    rec.queuedDirty = false;
-                }
+            if (rec == null) {
+                continue;
             }
             int tx = (int) (key >> 32);
             int tz = (int) key;
-            if (VoxelGreedyMesher.nearestChunkChebyshevDistance(camChunkX, camChunkZ, tx, tz) > lodRenderDistanceChunks) {
-                continue;
+            int nearestDist = VoxelGreedyMesher.nearestChunkChebyshevDistance(camChunkX, camChunkZ, tx, tz);
+            boolean shouldDispatch = false;
+            int targetStride = 0;
+            long jobGeneration = 0L;
+            synchronized (rec) {
+                rec.queuedDirty = false;
+                if (nearestDist <= lodRenderDistanceChunks && rec.state == TileState.DIRTY) {
+                    targetStride = VoxelGreedyMesher.selectStride(nearestDist, rec.stride, quality);
+                    rec.state = TileState.MESHING;
+                    jobGeneration = jobCounter.incrementAndGet();
+                    rec.generation = jobGeneration;
+                    shouldDispatch = true;
+                }
             }
-            tryScheduleTile(tx, tz, camChunkX, camChunkZ, minBuildHeight, true);
+            if (shouldDispatch) {
+                inFlightBuilds.incrementAndGet();
+                dispatchTileBuild(key, tx, tz, targetStride, minBuildHeight, rec, jobGeneration, invalidationEpoch);
+            }
         }
 
         if (tiles.size() > 8192) {
@@ -380,12 +604,14 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
         epoch.incrementAndGet();
         jobCounter.incrementAndGet();
         dirtyPriorityQueue.clear();
+        prebuiltUploads.clear();
         drainStaleUploads();
         for (TileRecord rec : tiles.values()) {
             synchronized (rec) {
                 if (rec.state != TileState.UNLOADED) {
                     rec.state = TileState.UNLOADED;
                     rec.stride = 0;
+                    rec.queuedDirty = false;
                     rec.generation = 0L;
                 }
             }
@@ -458,7 +684,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
                         || rec.state == TileState.DIRTY
                         || (rec.state == TileState.READY && rec.stride != targetStride)) {
                     rec.state = TileState.MESHING;
-                    rec.stride = targetStride;
+                    rec.queuedDirty = false;
                     jobGeneration = jobCounter.incrementAndGet();
                     rec.generation = jobGeneration;
                     shouldDispatch = true;
@@ -469,7 +695,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
 
             if (shouldDispatch) {
                 inFlightBuilds.incrementAndGet();
-                dispatchTileBuild(tc.tileX(), tc.tileZ(), targetStride, minBuildHeight, rec, jobGeneration, invalidationEpoch);
+                dispatchTileBuild(key, tc.tileX(), tc.tileZ(), targetStride, minBuildHeight, rec, jobGeneration, invalidationEpoch);
             }
         }
     }
@@ -498,6 +724,13 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
 
     public int drainCompletedUploadsDirectional(int maxPerFrame, DirectionalUploadTryConsumer consumer) {
         Objects.requireNonNull(consumer, "consumer");
+        return drainCompletedUploadsHorizon(maxPerFrame,
+                (tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, minY, maxY, horizonY, opaqueDirs, waterDirs) ->
+                        consumer.tryAccept(tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, minY, maxY, opaqueDirs, waterDirs));
+    }
+
+    public int drainCompletedUploadsHorizon(int maxPerFrame, HorizonUploadTryConsumer consumer) {
+        Objects.requireNonNull(consumer, "consumer");
         int limit = Math.max(1, maxPerFrame);
         int uploaded = 0;
 
@@ -518,6 +751,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
                             upload.opaqueIndexCount(),
                             upload.minWorldY(),
                             upload.maxWorldY(),
+                            upload.solidHorizonY(),
                             upload.opaqueDirQuads(),
                             upload.waterDirQuads());
                     if (accepted) {
@@ -538,12 +772,22 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
     public void close() {
         if (closed.compareAndSet(false, true)) {
             epoch.incrementAndGet();
+            prebuiltUploads.clear();
+            prebuiltDirectScratch = null;
             drainStaleUploads();
             tiles.clear();
         }
     }
 
+    /**
+     * Final post-worker-termination drain ensuring zero native {@link DirectStagingPool.StagingSlot} leaks on shutdown.
+     */
+    public void drainPendingUploadsOnShutdown() {
+        drainStaleUploads();
+    }
+
     private void dispatchTileBuild(
+            long tileKey,
             int tileX,
             int tileZ,
             int stride,
@@ -551,49 +795,55 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             TileRecord rec,
             long jobGeneration,
             long invalidationEpoch) {
-        int baseCx = tileX * VoxelGreedyMesher.TILE_CHUNK_SIDE;
-        int baseCz = tileZ * VoxelGreedyMesher.TILE_CHUNK_SIDE;
-        int side = VoxelGreedyMesher.TILE_CHUNK_SIDE;
-        // 16 interior chunks + 16 immediate border chunks (negZ, posZ, negX, posX) for seam-free culling
-        List<CompletableFuture<Optional<VoxelChunkSnapshot>>> futures = new ArrayList<>(side * side + side * 4);
-        for (int dz = 0; dz < side; dz++) {
-            for (int dx = 0; dx < side; dx++) {
-                futures.add(chunkLoader.loadChunk(baseCx + dx, baseCz + dz));
+        try {
+            int baseCx = tileX * VoxelGreedyMesher.TILE_CHUNK_SIDE;
+            int baseCz = tileZ * VoxelGreedyMesher.TILE_CHUNK_SIDE;
+            int side = VoxelGreedyMesher.TILE_CHUNK_SIDE;
+            // 16 interior chunks + 16 immediate border chunks (negZ, posZ, negX, posX) for seam-free culling
+            List<CompletableFuture<Optional<VoxelChunkSnapshot>>> futures = new ArrayList<>(side * side + side * 4);
+            for (int dz = 0; dz < side; dz++) {
+                for (int dx = 0; dx < side; dx++) {
+                    futures.add(chunkLoader.loadChunk(baseCx + dx, baseCz + dz));
+                }
             }
-        }
-        for (int dx = 0; dx < side; dx++) {
-            futures.add(chunkLoader.loadChunk(baseCx + dx, baseCz - 1));
-        }
-        for (int dx = 0; dx < side; dx++) {
-            futures.add(chunkLoader.loadChunk(baseCx + dx, baseCz + side));
-        }
-        for (int dz = 0; dz < side; dz++) {
-            futures.add(chunkLoader.loadChunk(baseCx - 1, baseCz + dz));
-        }
-        for (int dz = 0; dz < side; dz++) {
-            futures.add(chunkLoader.loadChunk(baseCx + side, baseCz + dz));
-        }
+            for (int dx = 0; dx < side; dx++) {
+                futures.add(chunkLoader.loadChunk(baseCx + dx, baseCz - 1));
+            }
+            for (int dx = 0; dx < side; dx++) {
+                futures.add(chunkLoader.loadChunk(baseCx + dx, baseCz + side));
+            }
+            for (int dz = 0; dz < side; dz++) {
+                futures.add(chunkLoader.loadChunk(baseCx - 1, baseCz + dz));
+            }
+            for (int dz = 0; dz < side; dz++) {
+                futures.add(chunkLoader.loadChunk(baseCx + side, baseCz + dz));
+            }
 
-        CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
-                .whenCompleteAsync((ignored, err) -> {
-                    try {
-                        if (err != null) {
-                            resetDirtyIfCurrent(rec, jobGeneration);
-                            return;
+            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
+                    .whenCompleteAsync((ignored, err) -> {
+                        try {
+                            if (err != null) {
+                                resetDirtyIfCurrent(tileKey, rec, jobGeneration);
+                                return;
+                            }
+                            if (closed.get() || invalidationEpoch < epoch.get() || isStale(rec, jobGeneration)) {
+                                return;
+                            }
+                            buildTileFromFutures(tileKey, tileX, tileZ, stride, minBuildHeight, rec, jobGeneration, invalidationEpoch, futures);
+                        } catch (Throwable t) {
+                            resetDirtyIfCurrent(tileKey, rec, jobGeneration);
+                        } finally {
+                            inFlightBuilds.decrementAndGet();
                         }
-                        if (closed.get() || invalidationEpoch < epoch.get() || isStale(rec, jobGeneration)) {
-                            return;
-                        }
-                        buildTileFromFutures(tileX, tileZ, stride, minBuildHeight, rec, jobGeneration, invalidationEpoch, futures);
-                    } catch (Throwable t) {
-                        resetDirtyIfCurrent(rec, jobGeneration);
-                    } finally {
-                        inFlightBuilds.decrementAndGet();
-                    }
-                }, workerPool);
+                    }, workerPool);
+        } catch (Throwable t) {
+            resetDirtyIfCurrent(tileKey, rec, jobGeneration);
+            inFlightBuilds.decrementAndGet();
+        }
     }
 
     private void buildTileFromFutures(
+            long tileKey,
             int tileX,
             int tileZ,
             int stride,
@@ -614,7 +864,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             }
         }
         if (!hasAnyData) {
-            markReadyIfCurrent(rec, jobGeneration, stride);
+            markEmptyReadyIfCurrent(rec, jobGeneration);
             return;
         }
 
@@ -623,18 +873,18 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
         VoxelChunkSnapshot[] negXChunks = sliceChunks(futures, interiorCount + side * 2, side);
         VoxelChunkSnapshot[] posXChunks = sliceChunks(futures, interiorCount + side * 3, side);
 
-        CanonicalPalette mergedBlocks = new CanonicalPalette("minecraft:air");
-        CanonicalPalette mergedBiomes = new CanonicalPalette("minecraft:plains");
+        CanonicalPalette mergedBlocks = CanonicalPalette.forBlocks("minecraft:air");
+        CanonicalPalette mergedBiomes = CanonicalPalette.forBiomes("minecraft:plains");
         VoxelMipDownsampler.VolumeWithWaterDrops coarse =
                 VoxelGreedyMesher.buildCoarseTileVolume(chunks, mergedBlocks, mergedBiomes, stride);
         if (coarse == null) {
-            markReadyIfCurrent(rec, jobGeneration, stride);
+            markEmptyReadyIfCurrent(rec, jobGeneration);
             return;
         }
 
         Optional<DirectStagingPool.StagingSlot> slotOpt = stagingPool.tryAcquire();
         if (slotOpt.isEmpty()) {
-            resetDirtyIfCurrent(rec, jobGeneration);
+            resetDirtyIfCurrent(tileKey, rec, jobGeneration);
             return;
         }
 
@@ -679,7 +929,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
                 if (res.indexCount() == 0 && !res.overflowed()) {
                     markReadyIfCurrent(rec, jobGeneration, effectiveStride);
                 } else {
-                    resetDirtyIfCurrent(rec, jobGeneration);
+                    resetDirtyIfCurrent(tileKey, rec, jobGeneration);
                 }
                 return;
             }
@@ -689,8 +939,13 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             completedUploads.add(new CompletedUpload(
                     tileX, tileZ, effectiveStride, invalidationEpoch, slot,
                     res.indexCount(), res.opaqueIndexCount(), res.minWorldY(), res.maxWorldY(),
-                    res.opaqueDirQuads(), res.waterDirQuads()));
+                    res.solidHorizonY(), res.opaqueDirQuads(), res.waterDirQuads()));
             handoffOwnedByQueue = true;
+            // Re-check AFTER enqueue to close TOCTOU window where close()/invalidateAllGpuTiles() raced with add()
+            if (closed.get() || invalidationEpoch < epoch.get()) {
+                drainStaleUploads();
+                return;
+            }
             markReadyIfCurrent(rec, jobGeneration, effectiveStride);
         } finally {
             if (!handoffOwnedByQueue) {
@@ -723,11 +978,28 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
         }
     }
 
-    private void resetDirtyIfCurrent(TileRecord rec, long jobGeneration) {
+    private void markEmptyReadyIfCurrent(TileRecord rec, long jobGeneration) {
+        synchronized (rec) {
+            if (rec.state == TileState.MESHING && rec.generation == jobGeneration) {
+                // Preserve existing rec.stride (e.g. startup coarse mesh) so tile upgrades immediately once chunks arrive!
+                rec.state = TileState.READY;
+            }
+        }
+    }
+
+    private void resetDirtyIfCurrent(long tileKey, TileRecord rec, long jobGeneration) {
+        boolean enqueue = false;
         synchronized (rec) {
             if (rec.state == TileState.MESHING && rec.generation == jobGeneration) {
                 rec.state = TileState.DIRTY;
+                if (!rec.queuedDirty) {
+                    rec.queuedDirty = true;
+                    enqueue = true;
+                }
             }
+        }
+        if (enqueue && !closed.get()) {
+            dirtyPriorityQueue.add(tileKey);
         }
     }
 

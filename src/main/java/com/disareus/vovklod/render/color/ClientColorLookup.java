@@ -14,6 +14,7 @@ import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
@@ -91,7 +92,8 @@ public final class ClientColorLookup implements ColorResolver {
             int bottomTexLayer,
             TintMode bottomTintMode,
             int fixedTintRgb,
-            boolean grassSideOverlay) {
+            boolean grassSideOverlay,
+            boolean foliage) {
     }
 
     public record BiomeEntry(int grassRgb, int foliageRgb, int waterRgb) {
@@ -224,6 +226,12 @@ public final class ClientColorLookup implements ColorResolver {
     }
 
     @Override
+    public boolean isFoliage(String blockId) {
+        BlockEntry entry = this.snapshot.blocks().get(blockId);
+        return entry != null && entry.foliage();
+    }
+
+    @Override
     public int resolveVertexTintRgb(String blockId, String biomeId, byte spanFlags, boolean isTopFace) {
         return resolveVertexTintRgb(blockId, biomeId, (spanFlags & ColorResolver.FLAG_WATER) != 0,
                 isTopFace ? ColorResolver.NORMAL_POS_Y : ColorResolver.NORMAL_POS_Z);
@@ -248,7 +256,12 @@ public final class ClientColorLookup implements ColorResolver {
         }
         boolean isSide = normalIdx != ColorResolver.NORMAL_POS_Y && normalIdx != ColorResolver.NORMAL_NEG_Y;
         if (isSide && entry.grassSideOverlay() && entry.sideTexLayer() > 0) {
-            return biome.grassRgb();
+            return switch (entry.sideTintMode()) {
+                case FOLIAGE -> biome.foliageRgb();
+                case WATER -> resolveCalibratedWaterRgb(biome.waterRgb());
+                case FIXED -> entry.fixedTintRgb();
+                case GRASS, NONE -> biome.grassRgb();
+            };
         }
 
         int layer;
@@ -277,10 +290,21 @@ public final class ClientColorLookup implements ColorResolver {
     }
 
     /**
-     * Rebuilds immutable {@link ColorSnapshot} and {@link TextureAtlasSnapshot} on the client thread.
+     * Rebuilds immutable {@link ColorSnapshot} and {@link TextureAtlasSnapshot} from a live {@link ClientLevel}.
      */
     public void rebuild(Minecraft mc, ClientLevel level, Runnable onReloaded) {
         if (mc == null || level == null) {
+            return;
+        }
+        rebuild(mc, level.registryAccess(), onReloaded);
+    }
+
+    /**
+     * Rebuilds immutable {@link ColorSnapshot} and {@link TextureAtlasSnapshot} from any {@link RegistryAccess}
+     * (pure CPU / zero OpenGL calls — safe to run during {@code LevelEvent.Load(ServerLevel)} for early world-entry meshing!).
+     */
+    public synchronized void rebuild(Minecraft mc, RegistryAccess registryAccess, Runnable onReloaded) {
+        if (mc == null || registryAccess == null) {
             return;
         }
 
@@ -324,11 +348,14 @@ public final class ClientColorLookup implements ColorResolver {
             TintMode bottomTint = (bottomSample.tinted() || forceAllFaceTint) ? tintInfo.mode() : TintMode.NONE;
 
             int sideTexLayer = sideSample.texLayer();
-            boolean grassOverlay = false;
-            if (state.is(Blocks.GRASS_BLOCK) && grassCompositeLayer > 0) {
+            boolean grassOverlay = sideSample.overlayComposite();
+            if (state.is(Blocks.GRASS_BLOCK) && !grassOverlay && grassCompositeLayer > 0) {
                 sideTexLayer = grassCompositeLayer;
                 grassOverlay = true;
             }
+            boolean isFoliageBlock = block instanceof LeavesBlock
+                    || key.contains("leaves")
+                    || key.contains("foliage");
 
             blockTable.put(key, new BlockEntry(
                     topSample.avgRgb(),
@@ -347,19 +374,11 @@ public final class ClientColorLookup implements ColorResolver {
                     bottomSample.texLayer(),
                     bottomTint,
                     tintInfo.fixedRgb(),
-                    grassOverlay));
+                    grassOverlay,
+                    isFoliageBlock));
         }
 
-        Map<String, BiomeEntry> biomeTable = new HashMap<>(128);
-        Registry<Biome> biomeRegistry = level.registryAccess().registryOrThrow(Registries.BIOME);
-        for (Map.Entry<ResourceKey<Biome>, Biome> e : biomeRegistry.entrySet()) {
-            String key = e.getKey().location().toString();
-            Biome biome = e.getValue();
-            biomeTable.put(key, new BiomeEntry(
-                    biome.getGrassColor(0.0, 0.0) & 0xFFFFFF,
-                    biome.getFoliageColor() & 0xFFFFFF,
-                    biome.getWaterColor() & 0xFFFFFF));
-        }
+        Map<String, BiomeEntry> biomeTable = buildBiomeTable(registryAccess);
 
         byte[] packed = new byte[atlasLayers.size() * LAYER_BYTES];
         for (int i = 0; i < atlasLayers.size(); i++) {
@@ -371,6 +390,33 @@ public final class ClientColorLookup implements ColorResolver {
         if (onReloaded != null) {
             onReloaded.run();
         }
+    }
+
+    /**
+     * Rebuilds only the per-world biome color table from {@code registryAccess} while preserving the resource-pack
+     * block/atlas cache. Pure registry read (zero client-thread / OpenGL access), safe on any thread!
+     */
+    public synchronized void rebuildBiomesOnly(RegistryAccess registryAccess) {
+        if (registryAccess == null) {
+            return;
+        }
+        ColorSnapshot cur = this.snapshot;
+        Map<String, BiomeEntry> biomeTable = buildBiomeTable(registryAccess);
+        this.snapshot = new ColorSnapshot(cur.blocks(), Map.copyOf(biomeTable), cur.waterTexLayer());
+    }
+
+    private static Map<String, BiomeEntry> buildBiomeTable(RegistryAccess registryAccess) {
+        Map<String, BiomeEntry> biomeTable = new HashMap<>(128);
+        Registry<Biome> biomeRegistry = registryAccess.registryOrThrow(Registries.BIOME);
+        for (Map.Entry<ResourceKey<Biome>, Biome> e : biomeRegistry.entrySet()) {
+            String key = e.getKey().location().toString();
+            Biome biome = e.getValue();
+            biomeTable.put(key, new BiomeEntry(
+                    biome.getGrassColor(0.0, 0.0) & 0xFFFFFF,
+                    biome.getFoliageColor() & 0xFFFFFF,
+                    biome.getWaterColor() & 0xFFFFFF));
+        }
+        return biomeTable;
     }
 
     public int blockTableSize() {
@@ -390,6 +436,7 @@ public final class ClientColorLookup implements ColorResolver {
             List<byte[]> atlasLayers,
             Map<ResourceLocation, TextureStats> spriteStatsCache) {
         TextureAtlasSprite sprite = null;
+        TextureAtlasSprite overlaySprite = null;
         boolean tinted = false;
         try {
             List<BakedQuad> quads = model.getQuads(state, dir, random, ModelData.EMPTY, null);
@@ -400,6 +447,16 @@ public final class ClientColorLookup implements ColorResolver {
                 BakedQuad quad = quads.get(0);
                 sprite = quad.getSprite();
                 tinted = quad.isTinted();
+                // Auto-detect dual-layer untinted-base + biome-tinted-overlay side blocks (vanilla & modded grass/moss sides!)
+                if (dir.getAxis().isHorizontal() && quads.size() >= 2 && !tinted) {
+                    for (int qi = 1; qi < quads.size(); qi++) {
+                        BakedQuad cand = quads.get(qi);
+                        if (cand.isTinted() && cand.getSprite() != null) {
+                            overlaySprite = cand.getSprite();
+                            break;
+                        }
+                    }
+                }
             }
         } catch (RuntimeException ignored) {
             // Fall back to particle icon below
@@ -415,9 +472,104 @@ public final class ClientColorLookup implements ColorResolver {
         TextureStats stats = extractSpriteStats(sprite, resourceManager, atlasLayers, spriteStatsCache);
         if (stats == null) {
             int mapRgb = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0xFFFFFF;
-            return new FaceSample(mapRgb, scaleRgb(mapRgb, 0.82f), 6, 0, tinted);
+            return new FaceSample(mapRgb, scaleRgb(mapRgb, 0.82f), 6, 0, tinted, false);
         }
-        return new FaceSample(stats.avgRgb(), stats.accentRgb(), stats.roughness(), stats.texLayer(), tinted);
+        if (overlaySprite != null && atlasLayers.size() < MAX_TEXTURE_LAYERS) {
+            int compLayer = buildSpriteOverlayComposite(sprite, overlaySprite, resourceManager, atlasLayers);
+            if (compLayer > 0) {
+                return new FaceSample(stats.avgRgb(), stats.accentRgb(), stats.roughness(), compLayer, false, true);
+            }
+        }
+        return new FaceSample(stats.avgRgb(), stats.accentRgb(), stats.roughness(), stats.texLayer(), tinted, false);
+    }
+
+    private static int buildSpriteOverlayComposite(
+            TextureAtlasSprite baseSprite,
+            TextureAtlasSprite overlaySprite,
+            ResourceManager resourceManager,
+            List<byte[]> atlasLayers) {
+        if (baseSprite == null || overlaySprite == null || atlasLayers.size() >= MAX_TEXTURE_LAYERS) {
+            return 0;
+        }
+        byte[] baseRgba = extractSpriteRgba16x16(baseSprite, resourceManager, false);
+        byte[] ovRgba = extractSpriteRgba16x16(overlaySprite, resourceManager, true);
+        if (baseRgba == null || ovRgba == null) {
+            return 0;
+        }
+        byte[] composite = new byte[LAYER_BYTES];
+        boolean anyOverlay = false;
+        for (int p = 0; p < TEX_SIZE * TEX_SIZE; p++) {
+            int off = p * 4;
+            int ovAlpha = ovRgba[off + 3] & 0xFF;
+            if (ovAlpha >= 128) {
+                composite[off] = ovRgba[off];
+                composite[off + 1] = ovRgba[off + 1];
+                composite[off + 2] = ovRgba[off + 2];
+                composite[off + 3] = (byte) 0xFF;
+                anyOverlay = true;
+            } else {
+                composite[off] = baseRgba[off];
+                composite[off + 1] = baseRgba[off + 1];
+                composite[off + 2] = baseRgba[off + 2];
+                composite[off + 3] = 0;
+            }
+        }
+        if (!anyOverlay) {
+            return 0;
+        }
+        int layerIdx = atlasLayers.size();
+        atlasLayers.add(composite);
+        return layerIdx;
+    }
+
+    private static byte[] extractSpriteRgba16x16(
+            TextureAtlasSprite sprite, ResourceManager resourceManager, boolean preserveTransparency) {
+        SpriteContents contents;
+        try {
+            contents = sprite.contents();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+        // Wrap each source independently so Sodium/ModernFix closed NativeImages cleanly fall through to mip/resourceManager
+        try {
+            NativeImage orig = contents.getOriginalImage();
+            if (orig != null) {
+                byte[] res = extractRgba16x16(orig, preserveTransparency);
+                if (res != null) {
+                    return res;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Fall through to mip level 0
+        }
+        try {
+            if (contents.byMipLevel != null && contents.byMipLevel.length > 0 && contents.byMipLevel[0] != null) {
+                byte[] res = extractRgba16x16(contents.byMipLevel[0], preserveTransparency);
+                if (res != null) {
+                    return res;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Fall through to ResourceManager PNG
+        }
+        if (resourceManager != null) {
+            try {
+                ResourceLocation spriteId = contents.name();
+                ResourceLocation texLoc = ResourceLocation.fromNamespaceAndPath(
+                        spriteId.getNamespace(), "textures/" + spriteId.getPath() + ".png");
+                Optional<Resource> res = resourceManager.getResource(texLoc);
+                if (res.isPresent()) {
+                    try (InputStream in = res.get().open(); NativeImage img = NativeImage.read(in)) {
+                        return extractRgba16x16(img, preserveTransparency);
+                    } catch (IOException ignored) {
+                        return null;
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private static TextureStats extractSpriteStats(
@@ -519,19 +671,36 @@ public final class ClientColorLookup implements ColorResolver {
             return null;
         }
         try {
+            int w = image.getWidth();
+            int h = image.getHeight();
+            int sampleH = (w > 0 && h > w && (h % w) == 0) ? w : h;
+
+            // Distinguish semi-transparent blocks (ice, frosted_ice, stained_glass, honey, slime) from binary-cutout leaves
+            int opaquePixels = 0;
+            int semiTransPixels = 0;
+            for (int y = 0; y < sampleH; y++) {
+                for (int x = 0; x < w; x++) {
+                    int alpha = (image.getPixelRGBA(x, y) >>> 24) & 0xFF;
+                    if (alpha >= 128) {
+                        opaquePixels++;
+                    } else if (alpha >= 16) {
+                        semiTransPixels++;
+                    }
+                }
+            }
+            boolean isSemiTransparent = semiTransPixels > 0 && (opaquePixels == 0 || semiTransPixels * 4 >= opaquePixels);
+            int alphaThreshold = isSemiTransparent ? 16 : 128;
+
             long rSum = 0L;
             long gSum = 0L;
             long bSum = 0L;
             double lumSum = 0.0;
             int count = 0;
-            int w = image.getWidth();
-            int h = image.getHeight();
-            int sampleH = (w > 0 && h > w && (h % w) == 0) ? w : h;
             for (int y = 0; y < sampleH; y++) {
                 for (int x = 0; x < w; x++) {
                     int abgr = image.getPixelRGBA(x, y);
                     int alpha = (abgr >>> 24) & 0xFF;
-                    if (alpha >= 128) {
+                    if (alpha >= alphaThreshold) {
                         int r = abgr & 0xFF;
                         int g = (abgr >>> 8) & 0xFF;
                         int b = (abgr >>> 16) & 0xFF;
@@ -561,7 +730,7 @@ public final class ClientColorLookup implements ColorResolver {
                 for (int x = 0; x < w; x++) {
                     int abgr = image.getPixelRGBA(x, y);
                     int alpha = (abgr >>> 24) & 0xFF;
-                    if (alpha >= 128) {
+                    if (alpha >= alphaThreshold) {
                         int r = abgr & 0xFF;
                         int g = (abgr >>> 8) & 0xFF;
                         int b = (abgr >>> 16) & 0xFF;
@@ -605,27 +774,51 @@ public final class ClientColorLookup implements ColorResolver {
             return null;
         }
         int frameSize = (h > w && (h % w) == 0) ? w : Math.min(w, h);
-        long rSum = 0L;
-        long gSum = 0L;
-        long bSum = 0L;
-        int opaqueCount = 0;
+        int opaquePixels = 0;
+        int semiTransPixels = 0;
         for (int y = 0; y < frameSize; y++) {
             for (int x = 0; x < frameSize; x++) {
-                int abgr = image.getPixelRGBA(x, y);
-                if (((abgr >>> 24) & 0xFF) >= 128) {
-                    rSum += abgr & 0xFF;
-                    gSum += (abgr >>> 8) & 0xFF;
-                    bSum += (abgr >>> 16) & 0xFF;
-                    opaqueCount++;
+                int a = (image.getPixelRGBA(x, y) >>> 24) & 0xFF;
+                if (a >= 128) {
+                    opaquePixels++;
+                } else if (a >= 16) {
+                    semiTransPixels++;
                 }
             }
         }
-        if (opaqueCount == 0 && !preserveTransparency) {
+        // Semi-transparent blocks (ice, frosted_ice, stained_glass, honey, slime) keep ALL pixels with alpha >= 16!
+        boolean isSemiTransparent = !preserveTransparency
+                && semiTransPixels > 0
+                && (opaquePixels == 0 || semiTransPixels * 4 >= opaquePixels);
+        int alphaThreshold = isSemiTransparent ? 16 : 128;
+
+        long rSum = 0L;
+        long gSum = 0L;
+        long bSum = 0L;
+        int validCount = 0;
+        for (int y = 0; y < frameSize; y++) {
+            for (int x = 0; x < frameSize; x++) {
+                int abgr = image.getPixelRGBA(x, y);
+                if (((abgr >>> 24) & 0xFF) >= alphaThreshold) {
+                    rSum += abgr & 0xFF;
+                    gSum += (abgr >>> 8) & 0xFF;
+                    bSum += (abgr >>> 16) & 0xFF;
+                    validCount++;
+                }
+            }
+        }
+        if (validCount == 0 && !preserveTransparency) {
             return null;
         }
-        int fillR = opaqueCount > 0 ? Math.min(255, Math.round((rSum / (float) opaqueCount) * 0.62f)) : 0;
-        int fillG = opaqueCount > 0 ? Math.min(255, Math.round((gSum / (float) opaqueCount) * 0.62f)) : 0;
-        int fillB = opaqueCount > 0 ? Math.min(255, Math.round((bSum / (float) opaqueCount) * 0.62f)) : 0;
+        // Only true binary-cutout foliage (leaves with >15% alpha==0 holes) gets deep 0.36x canopy shadow fill!
+        // Semi-transparent blocks (ice, glass) keep bright natural fill (0.92x) so ice NEVER looks like dark stone!
+        int totalFramePixels = frameSize * frameSize;
+        float holeShadowScale = isSemiTransparent
+                ? 0.92f
+                : ((validCount * 100 < totalFramePixels * 85) ? 0.36f : 0.62f);
+        int fillR = validCount > 0 ? Math.min(255, Math.round((rSum / (float) validCount) * holeShadowScale)) : 0;
+        int fillG = validCount > 0 ? Math.min(255, Math.round((gSum / (float) validCount) * holeShadowScale)) : 0;
+        int fillB = validCount > 0 ? Math.min(255, Math.round((bSum / (float) validCount) * holeShadowScale)) : 0;
 
         byte[] out = new byte[LAYER_BYTES];
         for (int ty = 0; ty < TEX_SIZE; ty++) {
@@ -646,7 +839,7 @@ public final class ClientColorLookup implements ColorResolver {
                         int abgr = image.getPixelRGBA(sx, sy);
                         int a = (abgr >>> 24) & 0xFF;
                         total++;
-                        if (a >= 128) {
+                        if (a >= alphaThreshold) {
                             cr += abgr & 0xFF;
                             cg += (abgr >>> 8) & 0xFF;
                             cb += (abgr >>> 16) & 0xFF;
@@ -770,7 +963,8 @@ public final class ClientColorLookup implements ColorResolver {
     private record TextureStats(int avgRgb, int accentRgb, int roughness, int texLayer) {
     }
 
-    private record FaceSample(int avgRgb, int accentRgb, int roughness, int texLayer, boolean tinted) {
+    private record FaceSample(
+            int avgRgb, int accentRgb, int roughness, int texLayer, boolean tinted, boolean overlayComposite) {
     }
 
     private static final class TintProbeGetter implements BlockAndTintGetter {

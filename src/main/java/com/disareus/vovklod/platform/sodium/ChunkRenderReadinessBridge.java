@@ -1,7 +1,6 @@
 package com.disareus.vovklod.platform.sodium;
 
 import com.disareus.vovklod.core.readiness.ChunkReadinessTracker;
-import it.unimi.dsi.fastutil.longs.Long2IntMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import net.minecraft.world.level.ChunkPos;
 
@@ -41,40 +40,23 @@ public final class ChunkRenderReadinessBridge {
         if (tracker == null || COMMITTED_SECTION_MASKS.isEmpty()) {
             return;
         }
-        int baseSecY = tracker.minSectionY();
-        int maxBits = tracker.sectionsCount();
-        for (Long2IntMap.Entry entry : COMMITTED_SECTION_MASKS.long2IntEntrySet()) {
-            int mask = entry.getIntValue();
-            if (mask == 0) {
-                continue;
-            }
-            long key = entry.getLongKey();
-            int cx = ChunkPos.getX(key);
-            int cz = ChunkPos.getZ(key);
-            int remaining = mask;
-            while (remaining != 0) {
-                int bit = Integer.numberOfTrailingZeros(remaining);
-                if (bit < maxBits) {
-                    tracker.onSectionCommitted(cx, baseSecY + bit, cz);
-                }
-                remaining &= remaining - 1;
-            }
-        }
+        tracker.replayMasks(COMMITTED_SECTION_MASKS);
     }
 
     public static void detach(ChunkReadinessTracker tracker) {
         synchronized (LOCK) {
             if (activeTracker == tracker) {
                 activeTracker = null;
+                COMMITTED_SECTION_MASKS.clear();
+                COMMITTED_SECTION_MASKS.trim(256);
             }
         }
     }
 
     public static void onSectionCommitted(int chunkX, int sectionY, int chunkZ) {
-        ChunkReadinessTracker tracker;
         long key = ChunkPos.asLong(chunkX, chunkZ);
         synchronized (LOCK) {
-            tracker = activeTracker;
+            ChunkReadinessTracker tracker = activeTracker;
             int baseSecY = (tracker != null) ? tracker.minSectionY() : minSectionY;
             int idx = sectionY - baseSecY;
             int addMask = 0;
@@ -85,35 +67,36 @@ public final class ChunkRenderReadinessBridge {
                 addMask |= (1 << (idx + 1));
             }
             if (addMask != 0) {
-                COMMITTED_SECTION_MASKS.put(key, COMMITTED_SECTION_MASKS.get(key) | addMask);
+                int prev = COMMITTED_SECTION_MASKS.get(key);
+                int next = prev | addMask;
+                if (next != prev) {
+                    COMMITTED_SECTION_MASKS.put(key, next);
+                }
+                if (tracker != null) {
+                    tracker.orChunkMask(chunkX, chunkZ, addMask);
+                }
             }
-        }
-        if (tracker != null) {
-            // Mask only the actually uploaded section (+1 above for stride bleed), never unbuilt sections below
-            tracker.onSectionCommitted(chunkX, sectionY, chunkZ);
-            tracker.onSectionCommitted(chunkX, sectionY + 1, chunkZ);
         }
     }
 
     public static void onChunkUnloaded(int chunkX, int chunkZ) {
-        ChunkReadinessTracker tracker;
         synchronized (LOCK) {
             COMMITTED_SECTION_MASKS.remove(ChunkPos.asLong(chunkX, chunkZ));
-            tracker = activeTracker;
-        }
-        if (tracker != null) {
-            tracker.onChunkUnloaded(chunkX, chunkZ);
+            ChunkReadinessTracker tracker = activeTracker;
+            if (tracker != null) {
+                tracker.onChunkUnloaded(chunkX, chunkZ);
+            }
         }
     }
 
     public static void onRendererReset() {
-        ChunkReadinessTracker tracker;
         synchronized (LOCK) {
             COMMITTED_SECTION_MASKS.clear();
-            tracker = activeTracker;
-        }
-        if (tracker != null) {
-            tracker.reset();
+            COMMITTED_SECTION_MASKS.trim(256);
+            ChunkReadinessTracker tracker = activeTracker;
+            if (tracker != null) {
+                tracker.reset();
+            }
         }
     }
 }

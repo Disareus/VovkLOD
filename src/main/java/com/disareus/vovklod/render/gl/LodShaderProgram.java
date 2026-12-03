@@ -78,6 +78,10 @@ public final class LodShaderProgram implements AutoCloseable {
             if (uIrisSkyTex >= 0) {
                 GL20.glUniform1i(uIrisSkyTex, 3);
             }
+            int uQuadTexBuf = GL20.glGetUniformLocation(prog, "u_QuadTexBuf");
+            if (uQuadTexBuf >= 0) {
+                GL20.glUniform1i(uQuadTexBuf, 4);
+            }
             GL20.glUseProgram(prevProg);
         }
 
@@ -145,8 +149,10 @@ public final class LodShaderProgram implements AutoCloseable {
         this.fragHeaderPrefix = chosenFragPrefix;
         this.mdiEnabled = activeMdi;
         this.opaqueVanilla = initialOpaque;
+        // Precompile waterVanilla at startup to eliminate mid-gameplay hitch when water first enters frustum
+        this.waterVanilla = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, true, false);
         LOGGER.info("VovKLod terrain renderer initialized: mode={}, earlyZ={}",
-                activeMdi ? "GL4.3+ Multi-Draw Indirect (SSBO, specialized passes)" : "GL3.3 BaseVertex Arena (specialized passes)",
+                activeMdi ? "GL4.3+ Multi-Draw Arrays Indirect (16B uvec4 Quad Pulling SSBO, Horizon Occlusion)" : "GL3.3 16B uvec4 Quad Pulling TBO (Horizon Occlusion)",
                 chosenFragPrefix.contains("VOVKLOD_EARLY_Z"));
     }
 
@@ -155,6 +161,9 @@ public final class LodShaderProgram implements AutoCloseable {
     }
 
     public Variant variant(boolean waterPass, boolean irisActive) {
+        if (closed) {
+            throw new IllegalStateException("LodShaderProgram has been closed");
+        }
         if (irisActive) {
             if (waterPass) {
                 if (waterIris == null) {

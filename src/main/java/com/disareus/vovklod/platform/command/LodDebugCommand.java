@@ -16,6 +16,10 @@ import java.util.List;
  * Registers {@code /lod} client Brigadier commands and F3 debug overlay metrics.
  */
 public final class LodDebugCommand {
+    private static final long HUD_STATS_REFRESH_NS = 250_000_000L; // 4 Hz F3 HUD refresh
+    private static long lastHudRefreshNs;
+    private static String cachedHudLine = "";
+
     private LodDebugCommand() {
     }
 
@@ -29,7 +33,7 @@ public final class LodDebugCommand {
                                     OverworldLodSession session = OverworldLodSession.active();
                                     if (session == null) {
                                         ctx.getSource().sendSuccess(
-                                                () -> Component.translatable("vovklod.command.purge.unavailable"), false);
+                                                () -> Component.translatable("vovklod.command.session.unavailable"), false);
                                         return 0;
                                     }
                                     boolean enabled = session.toggleDebugOverlay();
@@ -43,7 +47,7 @@ public final class LodDebugCommand {
                                     OverworldLodSession session = OverworldLodSession.active();
                                     if (session == null) {
                                         ctx.getSource().sendSuccess(
-                                                () -> Component.translatable("vovklod.command.purge.unavailable"), false);
+                                                () -> Component.translatable("vovklod.command.session.unavailable"), false);
                                         return 0;
                                     }
                                     OverworldLodSession.DebugStats stats = session.snapshotStats();
@@ -81,11 +85,14 @@ public final class LodDebugCommand {
                             }
                             ctx.getSource().sendSuccess(
                                     () -> Component.translatable("vovklod.command.purge.started"), false);
-                            session.purgeCacheAndReseed(Minecraft.getInstance())
-                                    .thenRun(() -> Minecraft.getInstance().execute(() ->
-                                            ctx.getSource().sendSuccess(
-                                                    () -> Component.translatable("vovklod.command.purge.completed"),
-                                                    false)));
+                            Minecraft mc = Minecraft.getInstance();
+                            session.purgeCacheAndReseed(mc)
+                                    .thenRun(() -> mc.execute(() -> {
+                                        if (mc.player != null && OverworldLodSession.active() == session) {
+                                            mc.player.displayClientMessage(
+                                                    Component.translatable("vovklod.command.purge.completed"), false);
+                                        }
+                                    }));
                             return 1;
                         })));
     }
@@ -93,7 +100,7 @@ public final class LodDebugCommand {
     private static int setTurboMode(CommandSourceStack source, TurboPreloadMode mode) {
         OverworldLodSession session = OverworldLodSession.active();
         if (session == null) {
-            source.sendSuccess(() -> Component.translatable("vovklod.command.purge.unavailable"), false);
+            source.sendSuccess(() -> Component.translatable("vovklod.command.session.unavailable"), false);
             return 0;
         }
         session.setTurboModeOverride(mode);
@@ -110,16 +117,21 @@ public final class LodDebugCommand {
         if (session == null) {
             return;
         }
-        OverworldLodSession.DebugStats stats = session.snapshotStats();
+        long nowNs = System.nanoTime();
+        if (cachedHudLine.isEmpty() || (nowNs - lastHudRefreshNs) >= HUD_STATS_REFRESH_NS) {
+            lastHudRefreshNs = nowNs;
+            OverworldLodSession.DebugStats stats = session.snapshotStats();
+            cachedHudLine = Component.translatable(
+                    "vovklod.hud.stats",
+                    stats.residentTiles(),
+                    stats.visibleTiles(),
+                    String.format("%.1f", stats.vramMb()),
+                    String.format("%.1f", stats.stagingMb()),
+                    stats.maskedWindowSide(),
+                    stats.turboGenerated(),
+                    stats.turboInFlight()).getString();
+        }
         List<String> left = event.getLeft();
-        left.add(Component.translatable(
-                "vovklod.hud.stats",
-                stats.residentTiles(),
-                stats.visibleTiles(),
-                String.format("%.1f", stats.vramMb()),
-                String.format("%.1f", stats.stagingMb()),
-                stats.maskedWindowSide(),
-                stats.turboGenerated(),
-                stats.turboInFlight()).getString());
+        left.add(cachedHudLine);
     }
 }

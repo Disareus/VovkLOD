@@ -18,7 +18,9 @@ import java.nio.ByteBuffer;
  */
 public final class BlockTextureArray implements AutoCloseable {
     private static final int MAX_MIP_LEVEL = 4; // 16 -> 8 -> 4 -> 2 -> 1
+    private static final int LINEAR_LUT_MAX = 4095;
     private static final float[] SRGB_TO_LINEAR = buildSrgbToLinearLut();
+    private static final byte[] LINEAR_TO_SRGB = buildLinearToSrgbLut();
 
     private final int textureId;
     private long uploadedVersion = -1L;
@@ -32,6 +34,15 @@ public final class BlockTextureArray implements AutoCloseable {
         return lut;
     }
 
+    private static byte[] buildLinearToSrgbLut() {
+        byte[] lut = new byte[LINEAR_LUT_MAX + 1];
+        for (int i = 0; i <= LINEAR_LUT_MAX; i++) {
+            double lin = i / (double) LINEAR_LUT_MAX;
+            lut[i] = (byte) Math.min(255, Math.max(0, (int) Math.round(Math.pow(lin, 1.0 / 2.2) * 255.0)));
+        }
+        return lut;
+    }
+
     private static byte linearToSrgbByte(float lin) {
         if (lin <= 0.0f) {
             return 0;
@@ -39,7 +50,8 @@ public final class BlockTextureArray implements AutoCloseable {
         if (lin >= 1.0f) {
             return (byte) 0xFF;
         }
-        return (byte) Math.min(255, Math.max(0, Math.round((float) Math.pow(lin, 1.0 / 2.2) * 255.0f)));
+        int idx = (int) (lin * LINEAR_LUT_MAX + 0.5f);
+        return LINEAR_TO_SRGB[Math.min(LINEAR_LUT_MAX, Math.max(0, idx))];
     }
 
     /**
@@ -88,18 +100,26 @@ public final class BlockTextureArray implements AutoCloseable {
         return dst;
     }
 
+    private int uploadedLayerCount = 1;
+
     public BlockTextureArray() {
+        int prevArrayTex = GL11.glGetInteger(GL30.GL_TEXTURE_BINDING_2D_ARRAY);
         this.textureId = GL11.glGenTextures();
         GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, textureId);
         GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR_MIPMAP_LINEAR);
-        GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+        // GL_LINEAR mag filter pairs with half-texel sharp pixel-art AA in lod_terrain.frag
+        GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
         GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_WRAP_S, GL11.GL_REPEAT);
         GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_WRAP_T, GL11.GL_REPEAT);
-        GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, 0);
+        GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, prevArrayTex);
     }
 
     public int textureId() {
         return textureId;
+    }
+
+    public int uploadedLayerCount() {
+        return uploadedLayerCount;
     }
 
     public void syncFrom(ClientColorLookup colorLookup) {
@@ -115,16 +135,21 @@ public final class BlockTextureArray implements AutoCloseable {
         int uploadLayers = Math.min(snap.layerCount(), maxGpuLayers);
         int byteCount = uploadLayers * ClientColorLookup.TEX_SIZE * ClientColorLookup.TEX_SIZE * 4;
 
+        int prevArrayTex = GL11.glGetInteger(GL30.GL_TEXTURE_BINDING_2D_ARRAY);
         int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
         int prevRowLength = GL11.glGetInteger(GL12.GL_UNPACK_ROW_LENGTH);
         int prevSkipRows = GL11.glGetInteger(GL12.GL_UNPACK_SKIP_ROWS);
         int prevSkipPixels = GL11.glGetInteger(GL12.GL_UNPACK_SKIP_PIXELS);
+        int prevImageHeight = GL11.glGetInteger(GL12.GL_UNPACK_IMAGE_HEIGHT);
+        int prevSkipImages = GL11.glGetInteger(GL12.GL_UNPACK_SKIP_IMAGES);
         int prevUnpackPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
         GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, 0);
         GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 1);
         GL11.glPixelStorei(GL12.GL_UNPACK_ROW_LENGTH, 0);
         GL11.glPixelStorei(GL12.GL_UNPACK_SKIP_ROWS, 0);
         GL11.glPixelStorei(GL12.GL_UNPACK_SKIP_PIXELS, 0);
+        GL11.glPixelStorei(GL12.GL_UNPACK_IMAGE_HEIGHT, 0);
+        GL11.glPixelStorei(GL12.GL_UNPACK_SKIP_IMAGES, 0);
 
         ByteBuffer directBuf = MemoryUtil.memAlloc(byteCount);
         try {
@@ -158,7 +183,7 @@ public final class BlockTextureArray implements AutoCloseable {
             }
 
             GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR_MIPMAP_LINEAR);
-            GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+            GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
             GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_WRAP_S, GL11.GL_REPEAT);
             GL11.glTexParameteri(GL30.GL_TEXTURE_2D_ARRAY, GL11.GL_TEXTURE_WRAP_T, GL11.GL_REPEAT);
             if (GL.getCapabilities().GL_EXT_texture_filter_anisotropic) {
@@ -168,13 +193,17 @@ public final class BlockTextureArray implements AutoCloseable {
                         EXTTextureFilterAnisotropic.GL_TEXTURE_MAX_ANISOTROPY_EXT,
                         Math.min(16.0f, Math.max(1.0f, maxAniso)));
             }
+            uploadedLayerCount = uploadLayers;
             uploadedVersion = snap.version();
         } finally {
             MemoryUtil.memFree(directBuf);
+            GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, prevArrayTex);
             GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, prevAlign);
             GL11.glPixelStorei(GL12.GL_UNPACK_ROW_LENGTH, prevRowLength);
             GL11.glPixelStorei(GL12.GL_UNPACK_SKIP_ROWS, prevSkipRows);
             GL11.glPixelStorei(GL12.GL_UNPACK_SKIP_PIXELS, prevSkipPixels);
+            GL11.glPixelStorei(GL12.GL_UNPACK_IMAGE_HEIGHT, prevImageHeight);
+            GL11.glPixelStorei(GL12.GL_UNPACK_SKIP_IMAGES, prevSkipImages);
             GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, prevUnpackPbo);
         }
     }

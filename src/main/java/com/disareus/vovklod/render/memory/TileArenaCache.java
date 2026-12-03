@@ -4,47 +4,48 @@ import com.disareus.vovklod.core.mesh.VoxelGreedyMesher;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL15;
-import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.opengl.GL31;
-import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.function.BiConsumer;
 
 /**
- * Mega-buffer GPU arena cache sub-allocating tile vertex geometry into large shared {@code VAO/VBO} arenas backed by
- * ONE single static shared Quad IBO across all arenas. Eliminates per-arena 12 MB IBOs, cuts GPU tile uploads in half,
- * keeps the index buffer hot in GPU L2 cache, and avoids per-frame boxing allocations.
+ * Mega-buffer GPU arena cache storing packed 16-byte {@code uvec4} quad descriptors (4 bytes/vertex — 3x smaller than
+ * 12B vertices with ZERO index buffer!) for programmable quad pulling via GL 4.3+ SSBO or GL 3.3 {@code GL_TEXTURE_BUFFER}.
+ * Each 24 MB arena holds {@code 1,572,864} quads ({@code 6.29M} vertices), tripling tiles per arena and cutting GPU
+ * vertex-fetch bandwidth by {@code 4.5x}.
  */
 public final class TileArenaCache implements AutoCloseable {
     public static final long DEFAULT_MAX_VRAM_BYTES = 1024L * 1024L * 1024L;
-    public static final int ARENA_VERTEX_CAPACITY = 2 * 1024 * 1024; // 24 MB VBO (2M * 12 B)
+    public static final int ARENA_QUAD_CAPACITY = 1_572_864; // 24 MB buffer (1.5M quads * 16 B = 6.29M vertices!)
     public static final long ARENA_BYTE_SIZE =
-            (long) ARENA_VERTEX_CAPACITY * VoxelGreedyMesher.VERTEX_STRIDE_BYTES;
-    private static final int INITIAL_SHARED_QUAD_CAPACITY = 65_536; // 1.5 MB shared IBO (covers up to 4 MB vertices/tile)
+            (long) ARENA_QUAD_CAPACITY * VoxelGreedyMesher.QUAD_STRIDE_BYTES;
 
     public static final class ArenaBucket {
         final int id;
-        final int vao;
-        final int vbo;
-        final BufferArenaAllocator vertexAlloc;
+        final int quadBuffer;
+        final int quadTexBuffer;
+        final BufferArenaAllocator quadAlloc;
         final List<TileArenaEntry> visiblePass = new ArrayList<>(512);
         final List<TileArenaEntry> waterPass = new ArrayList<>(256);
 
-        private ArenaBucket(int id, int vao, int vbo) {
+        private ArenaBucket(int id, int quadBuffer, int quadTexBuffer) {
             this.id = id;
-            this.vao = vao;
-            this.vbo = vbo;
-            this.vertexAlloc = new BufferArenaAllocator(ARENA_VERTEX_CAPACITY);
+            this.quadBuffer = quadBuffer;
+            this.quadTexBuffer = quadTexBuffer;
+            this.quadAlloc = new BufferArenaAllocator(ARENA_QUAD_CAPACITY);
         }
 
-        public int vao() {
-            return vao;
+        public int quadBuffer() {
+            return quadBuffer;
+        }
+
+        public int quadTexBuffer() {
+            return quadTexBuffer;
         }
 
         public List<TileArenaEntry> visiblePass() {
@@ -56,7 +57,7 @@ public final class TileArenaCache implements AutoCloseable {
         }
 
         public boolean isEmpty() {
-            return vertexAlloc.isEmpty();
+            return quadAlloc.isEmpty();
         }
     }
 
@@ -65,15 +66,16 @@ public final class TileArenaCache implements AutoCloseable {
         public final int tileX;
         public final int tileZ;
         public final ArenaBucket arena;
-        public final int baseVertex;
-        public final int vertexCount;
-        public final int opaqueVertexCount;
+        public final int baseQuad;
+        public final int quadCount;
+        public final int opaqueQuadCount;
         public final int indexCount;
         public final int opaqueIndexCount;
         public final int stride;
         public final long byteSize;
         public final int minWorldY;
         public final int maxWorldY;
+        public final int solidHorizonY;
         public final int[] opaqueDirQuads;
         public final int[] waterDirQuads;
 
@@ -87,15 +89,16 @@ public final class TileArenaCache implements AutoCloseable {
                 int tileX,
                 int tileZ,
                 ArenaBucket arena,
-                int baseVertex,
-                int vertexCount,
-                int opaqueVertexCount,
+                int baseQuad,
+                int quadCount,
+                int opaqueQuadCount,
                 int indexCount,
                 int opaqueIndexCount,
                 int stride,
                 long byteSize,
                 int minWorldY,
                 int maxWorldY,
+                int solidHorizonY,
                 int[] opaqueDirQuads,
                 int[] waterDirQuads,
                 int listIndex,
@@ -104,15 +107,16 @@ public final class TileArenaCache implements AutoCloseable {
             this.tileX = tileX;
             this.tileZ = tileZ;
             this.arena = arena;
-            this.baseVertex = baseVertex;
-            this.vertexCount = vertexCount;
-            this.opaqueVertexCount = opaqueVertexCount;
+            this.baseQuad = baseQuad;
+            this.quadCount = quadCount;
+            this.opaqueQuadCount = opaqueQuadCount;
             this.indexCount = indexCount;
             this.opaqueIndexCount = opaqueIndexCount;
             this.stride = stride;
             this.byteSize = byteSize;
             this.minWorldY = minWorldY;
             this.maxWorldY = maxWorldY;
+            this.solidHorizonY = solidHorizonY;
             this.opaqueDirQuads = opaqueDirQuads;
             this.waterDirQuads = waterDirQuads;
             this.listIndex = listIndex;
@@ -135,20 +139,16 @@ public final class TileArenaCache implements AutoCloseable {
             return arena;
         }
 
-        public int baseVertex() {
-            return baseVertex;
+        public int baseQuad() {
+            return baseQuad;
         }
 
-        public int vertexCount() {
-            return vertexCount;
+        public int quadCount() {
+            return quadCount;
         }
 
-        public int opaqueVertexCount() {
-            return opaqueVertexCount;
-        }
-
-        public int firstIndex() {
-            return 0;
+        public int opaqueQuadCount() {
+            return opaqueQuadCount;
         }
 
         public int indexCount() {
@@ -174,6 +174,10 @@ public final class TileArenaCache implements AutoCloseable {
         public int maxWorldY() {
             return maxWorldY;
         }
+
+        public int solidHorizonY() {
+            return solidHorizonY;
+        }
     }
 
     private static final Comparator<TileArenaEntry> OLDEST_FIRST =
@@ -187,8 +191,7 @@ public final class TileArenaCache implements AutoCloseable {
 
     private BiConsumer<Integer, Integer> evictionListener;
     private int copyStagingBufferId;
-    private int sharedQuadIboId;
-    private int sharedQuadCapacity;
+    private int emptyVaoId;
     private int nextArenaId = 1;
     private long arenaAllocatedBytes;
     private long usedTileBytes;
@@ -209,6 +212,13 @@ public final class TileArenaCache implements AutoCloseable {
         this.evictionListener = evictionListener;
     }
 
+    public int emptyVao() {
+        if (emptyVaoId == 0) {
+            emptyVaoId = GL30.glGenVertexArrays();
+        }
+        return emptyVaoId;
+    }
+
     public List<ArenaBucket> arenas() {
         return arenas;
     }
@@ -225,7 +235,7 @@ public final class TileArenaCache implements AutoCloseable {
     }
 
     public long vramAllocatedBytes() {
-        return arenaAllocatedBytes + ((long) sharedQuadCapacity * 6L * Integer.BYTES);
+        return arenaAllocatedBytes;
     }
 
     public long usedTileBytes() {
@@ -259,37 +269,7 @@ public final class TileArenaCache implements AutoCloseable {
             int tileX,
             int tileZ,
             int stride,
-            ByteBuffer vertexData,
-            ByteBuffer indexData,
-            int indexCount,
-            int opaqueIndexCount) {
-        return uploadTile(tileX, tileZ, stride, vertexData, indexData, indexCount, opaqueIndexCount, -64, 320);
-    }
-
-    public TileArenaEntry uploadTile(
-            int tileX,
-            int tileZ,
-            int stride,
-            ByteBuffer vertexData,
-            ByteBuffer indexData,
-            int indexCount,
-            int opaqueIndexCount,
-            int minWorldY,
-            int maxWorldY) {
-        return uploadTile(
-                tileX, tileZ, stride, vertexData, indexData, indexCount, opaqueIndexCount,
-                minWorldY, maxWorldY, null, null);
-    }
-
-    /**
-     * Sub-allocates and uploads tile vertex data into a shared GPU arena via orphaned {@code GL_COPY_READ_BUFFER -> glCopyBufferSubData}.
-     * Uses the shared static Quad IBO so zero per-tile index upload is needed!
-     */
-    public TileArenaEntry uploadTile(
-            int tileX,
-            int tileZ,
-            int stride,
-            ByteBuffer vertexData,
+            ByteBuffer quadData,
             ByteBuffer indexData,
             int indexCount,
             int opaqueIndexCount,
@@ -297,63 +277,102 @@ public final class TileArenaCache implements AutoCloseable {
             int maxWorldY,
             int[] opaqueDirQuads,
             int[] waterDirQuads) {
-        int vertexBytes = vertexData.remaining();
-        int vertexCount = vertexBytes / VoxelGreedyMesher.VERTEX_STRIDE_BYTES;
-        if (vertexCount <= 0 || indexCount <= 0 || vertexCount > ARENA_VERTEX_CAPACITY) {
+        return uploadTile(
+                tileX, tileZ, stride, quadData, indexData, indexCount, opaqueIndexCount,
+                minWorldY, maxWorldY, Integer.MIN_VALUE, opaqueDirQuads, waterDirQuads);
+    }
+
+    /**
+     * Sub-allocates and uploads 16-byte {@code uvec4} quad descriptors into a shared GPU arena via orphaned
+     * {@code GL_COPY_READ_BUFFER -> glCopyBufferSubData}. Zero index buffer upload and zero VAO attributes!
+     */
+    public TileArenaEntry uploadTile(
+            int tileX,
+            int tileZ,
+            int stride,
+            ByteBuffer quadData,
+            ByteBuffer indexData,
+            int indexCount,
+            int opaqueIndexCount,
+            int minWorldY,
+            int maxWorldY,
+            int solidHorizonY,
+            int[] opaqueDirQuads,
+            int[] waterDirQuads) {
+        int quadBytes = quadData.remaining();
+        int quadCount = quadBytes / VoxelGreedyMesher.QUAD_STRIDE_BYTES;
+        if (quadCount <= 0 || indexCount <= 0 || quadCount > ARENA_QUAD_CAPACITY) {
             return null;
         }
         int opaqueQuads = opaqueIndexCount / 6;
-        int waterQuads = (indexCount - opaqueIndexCount) / 6;
-        int maxPassQuads = Math.max(opaqueQuads, waterQuads);
-        ensureSharedQuadIbo(maxPassQuads);
 
         long tileKey = TileVramCache.packTileKey(tileX, tileZ);
+        TileArenaEntry existing = entryMap.get(tileKey);
 
-        // Free previous slice for this exact tile first so replacing a tile reuses its space cleanly
-        TileArenaEntry existing = removeEntryByKey(tileKey);
-        if (existing != null) {
-            freeEntrySlice(existing);
-        }
-
-        ArenaSlice slice = tryAllocateSlice(vertexCount);
-        if (slice == null) {
-            // Try creating a new arena if under VRAM cap
-            if (arenaAllocatedBytes + ARENA_BYTE_SIZE <= maxVramBytes) {
-                ArenaBucket created = createArenaOnRenderThread();
-                int bv = created.vertexAlloc.allocate(vertexCount);
-                if (bv >= 0) {
-                    slice = new ArenaSlice(created, bv);
-                }
+        // Try allocating new slice BEFORE destroying existing tile so a full/fragmented VRAM cap never leaves a hole
+        ArenaSlice slice = tryAllocateSlice(quadCount);
+        if (slice == null && arenaAllocatedBytes + ARENA_BYTE_SIZE <= maxVramBytes) {
+            ArenaBucket created = createArenaOnRenderThread();
+            int bq = created.quadAlloc.allocate(quadCount);
+            if (bq >= 0) {
+                slice = new ArenaSlice(created, bq);
             }
         }
         if (slice == null) {
-            // Evict off-screen LRU tiles until space opens in any existing arena
-            evictOffscreenFor(vertexCount, tileKey);
-            slice = tryAllocateSlice(vertexCount);
+            evictOffscreenFor(quadCount, tileKey);
+            slice = tryAllocateSlice(quadCount);
+            if (slice == null && arenaAllocatedBytes + ARENA_BYTE_SIZE <= maxVramBytes) {
+                ArenaBucket created = createArenaOnRenderThread();
+                int bq = created.quadAlloc.allocate(quadCount);
+                if (bq >= 0) {
+                    slice = new ArenaSlice(created, bq);
+                }
+            }
+        }
+        boolean replacedExistingEarly = false;
+        if (slice == null && existing != null && existing.quadCount >= quadCount) {
+            // Guaranteed to fit back into existing's own freed slice without risking a hole
+            removeEntryByKey(tileKey);
+            freeEntrySlice(existing, false);
+            replacedExistingEarly = true;
+            int bq = existing.arena.quadAlloc.allocate(quadCount);
+            if (bq >= 0) {
+                slice = new ArenaSlice(existing.arena, bq);
+            }
         }
         if (slice == null) {
             return null;
         }
 
         ArenaBucket bucket = slice.arena;
-        // Single orphaned GL_COPY_READ_BUFFER -> glCopyBufferSubData upload (zero IBO upload!)
         if (copyStagingBufferId == 0) {
             copyStagingBufferId = GL15.glGenBuffers();
         }
-        GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, copyStagingBufferId);
-        GL15.glBufferData(GL31.GL_COPY_READ_BUFFER, vertexData, GL15.GL_STREAM_DRAW);
-        GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, bucket.vbo);
-        GL31.glCopyBufferSubData(
-                GL31.GL_COPY_READ_BUFFER,
-                GL31.GL_COPY_WRITE_BUFFER,
-                0L,
-                (long) slice.baseVertex * VoxelGreedyMesher.VERTEX_STRIDE_BYTES,
-                vertexBytes);
+        int prevCopyRead = GL11.glGetInteger(GL31.GL_COPY_READ_BUFFER);
+        int prevCopyWrite = GL11.glGetInteger(GL31.GL_COPY_WRITE_BUFFER);
+        try {
+            GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, copyStagingBufferId);
+            GL15.glBufferData(GL31.GL_COPY_READ_BUFFER, quadData, GL15.GL_STREAM_DRAW);
+            GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, bucket.quadBuffer);
+            GL31.glCopyBufferSubData(
+                    GL31.GL_COPY_READ_BUFFER,
+                    GL31.GL_COPY_WRITE_BUFFER,
+                    0L,
+                    (long) slice.baseQuad * VoxelGreedyMesher.QUAD_STRIDE_BYTES,
+                    quadBytes);
+        } finally {
+            GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, prevCopyRead);
+            GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, prevCopyWrite);
+        }
 
-        GL15.glBindBuffer(GL31.GL_COPY_READ_BUFFER, 0);
-        GL15.glBindBuffer(GL31.GL_COPY_WRITE_BUFFER, 0);
+        // Now that the replacement slice is uploaded safely, retire the previous entry for this tileKey
+        if (!replacedExistingEarly && existing != null) {
+            TileArenaEntry old = removeEntryByKey(tileKey);
+            if (old != null) {
+                freeEntrySlice(old, true);
+            }
+        }
 
-        int opaqueVertexCount = opaqueQuads * 4;
         int[] validOpaqueDirs = (opaqueDirQuads != null && opaqueDirQuads.length == VoxelGreedyMesher.DIR_BUCKET_COUNT)
                 ? opaqueDirQuads : null;
         int[] validWaterDirs = (waterDirQuads != null && waterDirQuads.length == VoxelGreedyMesher.WATER_BUCKET_COUNT)
@@ -361,50 +380,14 @@ public final class TileArenaCache implements AutoCloseable {
         int listIdx = entryList.size();
         TileArenaEntry entry = new TileArenaEntry(
                 tileKey, tileX, tileZ, bucket,
-                slice.baseVertex, vertexCount, opaqueVertexCount,
+                slice.baseQuad, quadCount, opaqueQuads,
                 indexCount, opaqueIndexCount,
-                stride, vertexBytes, minWorldY, maxWorldY, validOpaqueDirs, validWaterDirs, listIdx, frameCounter);
+                stride, quadBytes, minWorldY, maxWorldY, solidHorizonY,
+                validOpaqueDirs, validWaterDirs, listIdx, frameCounter);
         entryMap.put(tileKey, entry);
         entryList.add(entry);
-        usedTileBytes += vertexBytes;
+        usedTileBytes += quadBytes;
         return entry;
-    }
-
-    private void ensureSharedQuadIbo(int neededQuads) {
-        if (sharedQuadIboId != 0 && neededQuads <= sharedQuadCapacity) {
-            return;
-        }
-        int newQuadCap = Math.max(INITIAL_SHARED_QUAD_CAPACITY, Integer.highestOneBit(Math.max(1, neededQuads)) << 1);
-        int indexCount = newQuadCap * 6;
-        int byteCount = indexCount * Integer.BYTES;
-
-        int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
-        GL30.glBindVertexArray(0);
-        if (sharedQuadIboId == 0) {
-            sharedQuadIboId = GL15.glGenBuffers();
-        }
-        ByteBuffer buf = MemoryUtil.memAlloc(byteCount).order(ByteOrder.nativeOrder());
-        try {
-            long ptr = MemoryUtil.memAddress(buf);
-            for (int q = 0; q < newQuadCap; q++) {
-                int base = q << 2;
-                MemoryUtil.memPutInt(ptr, base);
-                MemoryUtil.memPutInt(ptr + 4L, base + 1);
-                MemoryUtil.memPutInt(ptr + 8L, base + 2);
-                MemoryUtil.memPutInt(ptr + 12L, base);
-                MemoryUtil.memPutInt(ptr + 16L, base + 2);
-                MemoryUtil.memPutInt(ptr + 20L, base + 3);
-                ptr += 24L;
-            }
-            buf.position(0).limit(byteCount);
-            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, sharedQuadIboId);
-            GL15.glBufferData(GL15.GL_ELEMENT_ARRAY_BUFFER, buf, GL15.GL_STATIC_DRAW);
-            GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, 0);
-            sharedQuadCapacity = newQuadCap;
-        } finally {
-            MemoryUtil.memFree(buf);
-            GL30.glBindVertexArray(prevVao);
-        }
     }
 
     private TileArenaEntry removeEntryByKey(long tileKey) {
@@ -424,18 +407,18 @@ public final class TileArenaCache implements AutoCloseable {
         return removed;
     }
 
-    private ArenaSlice tryAllocateSlice(int vertexCount) {
+    private ArenaSlice tryAllocateSlice(int quadCount) {
         for (int i = 0, n = arenas.size(); i < n; i++) {
             ArenaBucket arena = arenas.get(i);
-            int bv = arena.vertexAlloc.allocate(vertexCount);
-            if (bv >= 0) {
-                return new ArenaSlice(arena, bv);
+            int bq = arena.quadAlloc.allocate(quadCount);
+            if (bq >= 0) {
+                return new ArenaSlice(arena, bq);
             }
         }
         return null;
     }
 
-    private void evictOffscreenFor(int neededVertices, long skipKey) {
+    private void evictOffscreenFor(int neededQuads, long skipKey) {
         evictionScratch.clear();
         long activeStamp = frameCounter;
         for (int i = 0, n = entryList.size(); i < n; i++) {
@@ -455,54 +438,50 @@ public final class TileArenaCache implements AutoCloseable {
             if (removeEntryByKey(entry.tileKey) == null) {
                 continue;
             }
-            freeEntrySlice(entry);
+            ArenaBucket b = entry.arena;
+            freeEntrySlice(entry, true);
             if (evictionListener != null) {
                 evictionListener.accept(entry.tileX, entry.tileZ);
             }
-            ArenaBucket b = entry.arena;
-            if (b.vertexAlloc.capacity() - b.vertexAlloc.used() >= neededVertices) {
+            // Only stop evicting when a CONTIGUOUS span exists (or an empty arena freed VRAM budget for a new arena)
+            if (arenaAllocatedBytes + ARENA_BYTE_SIZE <= maxVramBytes || b.quadAlloc.hasContiguousSpan(neededQuads)) {
                 break;
             }
         }
         evictionScratch.clear();
     }
 
-    private void freeEntrySlice(TileArenaEntry entry) {
-        entry.arena.vertexAlloc.free(entry.baseVertex, entry.vertexCount);
+    private void freeEntrySlice(TileArenaEntry entry, boolean reclaimEmptyArena) {
+        ArenaBucket arena = entry.arena;
+        arena.quadAlloc.free(entry.baseQuad, entry.quadCount);
         usedTileBytes = Math.max(0L, usedTileBytes - entry.byteSize);
+        if (reclaimEmptyArena && arena.isEmpty() && arenas.size() > 1) {
+            if (arenas.remove(arena)) {
+                GL11.glDeleteTextures(arena.quadTexBuffer);
+                GL15.glDeleteBuffers(arena.quadBuffer);
+                arenaAllocatedBytes = Math.max(0L, arenaAllocatedBytes - ARENA_BYTE_SIZE);
+            }
+        }
     }
 
     private ArenaBucket createArenaOnRenderThread() {
-        ensureSharedQuadIbo(INITIAL_SHARED_QUAD_CAPACITY);
-        int vao = GL30.glGenVertexArrays();
-        int vbo = GL15.glGenBuffers();
+        int prevTexBufBinding = GL11.glGetInteger(GL31.GL_TEXTURE_BINDING_BUFFER);
+        int prevBufBinding = GL11.glGetInteger(GL31.GL_TEXTURE_BUFFER);
+        int quadBuffer = GL15.glGenBuffers();
+        int quadTexBuffer = GL11.glGenTextures();
+        try {
+            GL15.glBindBuffer(GL31.GL_TEXTURE_BUFFER, quadBuffer);
+            GL15.glBufferData(GL31.GL_TEXTURE_BUFFER, ARENA_BYTE_SIZE, GL15.GL_STATIC_DRAW);
 
-        GL30.glBindVertexArray(vao);
+            // Zero-cost GL_RGBA32UI texture-buffer view over the exact same quadBuffer for GL 3.3 fallback!
+            GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, quadTexBuffer);
+            GL31.glTexBuffer(GL31.GL_TEXTURE_BUFFER, GL30.GL_RGBA32UI, quadBuffer);
+        } finally {
+            GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, prevTexBufBinding);
+            GL15.glBindBuffer(GL31.GL_TEXTURE_BUFFER, prevBufBinding);
+        }
 
-        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vbo);
-        GL15.glBufferData(
-                GL15.GL_ARRAY_BUFFER,
-                (long) ARENA_VERTEX_CAPACITY * VoxelGreedyMesher.VERTEX_STRIDE_BYTES,
-                GL15.GL_STATIC_DRAW);
-
-        // 12-byte packed vertex layout (25% less VRAM & GPU vertex fetch bandwidth than 16-byte layout):
-        //   loc 0 (offset 0, 4B): uint a_PosAttr  (x[0..6] | z[7..13] | shiftedY[14..23] | lcx[24..25] | lcz[26..27] | normal[28..30] | grassSide[31])
-        //   loc 1 (offset 4, 4B): ubyte4 norm a_ColorAo (R, G, B, AO)
-        //   loc 2 (offset 8, 4B): uint a_Flags    (texLayer[0..10] | secIdx[11..15] | extra5[16..20] | sky[21..24] | block[25..28] | isWater[29] | grassSide[30])
-        GL30.glVertexAttribIPointer(0, 1, GL11.GL_UNSIGNED_INT, VoxelGreedyMesher.VERTEX_STRIDE_BYTES, 0L);
-        GL20.glEnableVertexAttribArray(0);
-        GL20.glVertexAttribPointer(1, 4, GL11.GL_UNSIGNED_BYTE, true, VoxelGreedyMesher.VERTEX_STRIDE_BYTES, 4L);
-        GL20.glEnableVertexAttribArray(1);
-        GL30.glVertexAttribIPointer(2, 1, GL11.GL_UNSIGNED_INT, VoxelGreedyMesher.VERTEX_STRIDE_BYTES, 8L);
-        GL20.glEnableVertexAttribArray(2);
-
-        // Bind the single shared static Quad IBO into this VAO (zero per-arena IBO VRAM!)
-        GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, sharedQuadIboId);
-
-        GL30.glBindVertexArray(0);
-        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
-
-        ArenaBucket bucket = new ArenaBucket(nextArenaId++, vao, vbo);
+        ArenaBucket bucket = new ArenaBucket(nextArenaId++, quadBuffer, quadTexBuffer);
         arenas.add(bucket);
         arenaAllocatedBytes += ARENA_BYTE_SIZE;
         return bucket;
@@ -514,18 +493,17 @@ public final class TileArenaCache implements AutoCloseable {
         evictionScratch.clear();
         usedTileBytes = 0L;
         for (ArenaBucket arena : arenas) {
-            GL30.glDeleteVertexArrays(arena.vao);
-            GL15.glDeleteBuffers(arena.vbo);
+            GL11.glDeleteTextures(arena.quadTexBuffer);
+            GL15.glDeleteBuffers(arena.quadBuffer);
         }
         arenas.clear();
         if (copyStagingBufferId != 0) {
             GL15.glDeleteBuffers(copyStagingBufferId);
             copyStagingBufferId = 0;
         }
-        if (sharedQuadIboId != 0) {
-            GL15.glDeleteBuffers(sharedQuadIboId);
-            sharedQuadIboId = 0;
-            sharedQuadCapacity = 0;
+        if (emptyVaoId != 0) {
+            GL30.glDeleteVertexArrays(emptyVaoId);
+            emptyVaoId = 0;
         }
         arenaAllocatedBytes = 0L;
     }
@@ -535,6 +513,6 @@ public final class TileArenaCache implements AutoCloseable {
         clearAll();
     }
 
-    private record ArenaSlice(ArenaBucket arena, int baseVertex) {
+    private record ArenaSlice(ArenaBucket arena, int baseQuad) {
     }
 }

@@ -185,4 +185,76 @@ class RenderMemoryAndCoordinatorTest {
             pool.close();
         }
     }
+
+    @Test
+    void horizonOccluderCullsHiddenValleysAndPreservesPeaks() {
+        var occluder = new LodWorldRenderer.HorizonOccluder();
+        occluder.reset();
+
+        // Standard upright forward perspective looking down -Z (camera at origin, 70 deg FOV)
+        var vp = new org.joml.Matrix4f()
+                .perspective((float) Math.toRadians(70.0), 16.0f / 9.0f, 4.0f, 4096.0f)
+                .lookAt(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f);
+
+        // Closer solid mountain plateau spanning X=[-120..120], Z=[-260..-200] at relative height Y=+40
+        occluder.rasterizeSolidPlane(vp, -120.0f, 120.0f, 40.0f, -260.0f, -200.0f);
+
+        // Distant valley strictly behind the ridge at Z=[-700..-636], Y=[-20..+30] MUST be occluded!
+        assertTrue(
+                occluder.isBoxOccluded(vp, -32.0f, 32.0f, -20.0f, 30.0f, -700.0f, -636.0f),
+                "Distant valley hidden behind closer solid mountain wall must be culled by HorizonOccluder");
+
+        // Tall alpine peak rising high above the ridge (Y=+220 at Z=-700) MUST NOT be occluded!
+        assertFalse(
+                occluder.isBoxOccluded(vp, -32.0f, 32.0f, -20.0f, 220.0f, -700.0f, -636.0f),
+                "Tall mountain peak rising above the closer ridge must never be culled");
+
+        // Side valley outside the mountain's horizontal span (X=[300..364]) MUST NOT be occluded!
+        assertFalse(
+                occluder.isBoxOccluded(vp, 300.0f, 364.0f, -20.0f, 30.0f, -700.0f, -636.0f),
+                "Tile outside the horizontal silhouette of the mountain ridge must never be culled");
+    }
+
+    @Test
+    void bufferArenaAllocatorChecksContiguousSpansAndRejectsDoubleFree() {
+        BufferArenaAllocator alloc = new BufferArenaAllocator(10);
+        int a = alloc.allocate(3);
+        int b = alloc.allocate(3);
+        int c = alloc.allocate(3);
+        assertEquals(0, a);
+        assertEquals(3, b);
+        assertEquals(6, c);
+
+        // Free 'a' (3 slots) and 'c' (3 slots) -> total free = 7 (3 + 4), max contiguous = 4
+        alloc.free(a, 3);
+        alloc.free(c, 3);
+        assertTrue(alloc.hasContiguousSpan(4));
+        assertFalse(alloc.hasContiguousSpan(5));
+
+        // Double-freeing an already-free span must throw instead of corrupting used
+        assertThrows(IllegalStateException.class, () -> alloc.free(a, 3));
+        assertEquals(3, alloc.used());
+    }
+
+    @Test
+    void directStagingPoolDoubleReleaseIsIdempotent() {
+        DirectStagingPool pool = new DirectStagingPool(2);
+        try {
+            var slot1 = pool.tryAcquire().orElseThrow();
+            var slot2 = pool.tryAcquire().orElseThrow();
+            assertTrue(pool.tryAcquire().isEmpty());
+
+            pool.release(slot1);
+            pool.release(slot1); // Duplicate release must be ignored
+
+            var re1 = pool.tryAcquire();
+            assertTrue(re1.isPresent());
+            assertTrue(pool.tryAcquire().isEmpty(), "Double release must not enqueue duplicate slot");
+
+            pool.release(re1.orElseThrow());
+            pool.release(slot2);
+        } finally {
+            pool.close();
+        }
+    }
 }

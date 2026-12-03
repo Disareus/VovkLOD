@@ -107,4 +107,25 @@ class ChunkReadinessTrackerTest {
         assertEquals(0xFFFFFFFF, directCopy.get(0));
         assertEquals(0, directCopy.get((3 << 7) | 3));
     }
+
+    @Test
+    void tileFullyMaskedMatchesOverworld24SectionMaskAndResetForcesReinit() {
+        ChunkReadinessTracker tracker = new ChunkReadinessTracker(-4, 24, 12);
+        assertTrue(tracker.recenter(0, 0));
+
+        // Commit only the 24 real Overworld sections (0x00FFFFFF, not 0xFFFFFFFF) for all 16 chunks of tile (0, 0)
+        int overworld24Mask = (1 << 24) - 1;
+        for (int dz = 0; dz < 4; dz++) {
+            for (int dx = 0; dx < 4; dx++) {
+                tracker.orChunkMask(dx, dz, overworld24Mask);
+            }
+        }
+        assertTrue(tracker.isTileFullyMasked(0, 0),
+                "Tile with all 24 Overworld sections committed must report fully masked");
+
+        // After reset(), recentering on the SAME origin (0, 0) must re-initialize and return true
+        tracker.reset();
+        assertTrue(tracker.recenter(0, 0), "recenter after reset() at same origin must return true");
+        assertFalse(tracker.isTileFullyMasked(0, 0));
+    }
 }

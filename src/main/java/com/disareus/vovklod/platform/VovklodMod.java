@@ -2,8 +2,10 @@ package com.disareus.vovklod.platform;
 
 import com.disareus.vovklod.platform.command.LodDebugCommand;
 import com.disareus.vovklod.platform.gui.VovklodConfigScreen;
+import com.disareus.vovklod.producer.StartupLodPrewarmer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.packs.resources.ResourceManagerReloadListener;
 import net.minecraft.world.level.Level;
 import net.neoforged.api.distmarker.Dist;
@@ -16,8 +18,6 @@ import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.event.config.ModConfigEvent;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
-import net.neoforged.neoforge.client.event.CustomizeGuiOverlayEvent;
-import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
 import net.neoforged.neoforge.client.event.RegisterClientReloadListenersEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.client.event.ViewportEvent;
@@ -25,6 +25,8 @@ import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.level.ChunkEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
+import net.neoforged.neoforge.event.server.ServerStartedEvent;
+import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 
 /**
  * Client-side NeoForge entrypoint for VovKLod wiring Mod Event Bus, Game Event Bus, Mixins, config, and crash reporting.
@@ -48,6 +50,8 @@ public final class VovklodMod {
         // NeoForge Game Event Bus listeners
         NeoForge.EVENT_BUS.addListener(VovklodMod::onLevelLoad);
         NeoForge.EVENT_BUS.addListener(VovklodMod::onLevelUnload);
+        NeoForge.EVENT_BUS.addListener(VovklodMod::onServerStarted);
+        NeoForge.EVENT_BUS.addListener(VovklodMod::onServerStopping);
         NeoForge.EVENT_BUS.addListener(VovklodMod::onLoggingOut);
         NeoForge.EVENT_BUS.addListener(VovklodMod::onChunkLoad);
         NeoForge.EVENT_BUS.addListener(VovklodMod::onChunkUnload);
@@ -89,6 +93,7 @@ public final class VovklodMod {
 
     private static void onRegisterClientReloadListeners(RegisterClientReloadListenersEvent event) {
         event.registerReloadListener((ResourceManagerReloadListener) resourceManager -> {
+            StartupLodPrewarmer.invalidateCachedColorLookup();
             OverworldLodSession session = OverworldLodSession.active();
             if (session != null) {
                 session.onResourcePackReload(Minecraft.getInstance());
@@ -97,10 +102,25 @@ public final class VovklodMod {
     }
 
     private static void onLevelLoad(LevelEvent.Load event) {
-        if (event.getLevel() instanceof ClientLevel clientLevel
+        if (event.getLevel() instanceof ServerLevel serverLevel
+                && serverLevel.dimension() == Level.OVERWORLD
+                && !serverLevel.getServer().isDedicatedServer()) {
+            OverworldLodSession.beginStartupPrewarm(Minecraft.getInstance(), serverLevel);
+        } else if (event.getLevel() instanceof ClientLevel clientLevel
                 && clientLevel.dimension() == Level.OVERWORLD) {
             OverworldLodSession.openForOverworld(Minecraft.getInstance(), clientLevel);
         }
+    }
+
+    private static void onServerStarted(ServerStartedEvent event) {
+        if (!event.getServer().isDedicatedServer()) {
+            StartupLodPrewarmer.awaitBaseHorizon();
+        }
+    }
+
+    private static void onServerStopping(ServerStoppingEvent event) {
+        StartupLodPrewarmer.cancelAndCloseUnadopted();
+        OverworldLodSession.awaitPendingCloses();
     }
 
     private static void onLevelUnload(LevelEvent.Unload event) {
@@ -129,7 +149,9 @@ public final class VovklodMod {
                 && clientLevel.dimension() == Level.OVERWORLD) {
             OverworldLodSession session = OverworldLodSession.active();
             if (session != null) {
-                session.onChunkUnloaded(event.getChunk().getPos().x, event.getChunk().getPos().z);
+                net.minecraft.world.level.chunk.LevelChunk lc =
+                        (event.getChunk() instanceof net.minecraft.world.level.chunk.LevelChunk c) ? c : null;
+                session.onChunkUnloaded(clientLevel, lc, event.getChunk().getPos().x, event.getChunk().getPos().z);
             }
         }
     }

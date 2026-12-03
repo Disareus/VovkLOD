@@ -66,7 +66,6 @@ public final class BufferArenaAllocator {
         if (offset < 0 || offset + count > capacity) {
             throw new IllegalArgumentException("Invalid free slice: offset=" + offset + ", count=" + count);
         }
-        used = Math.max(0, used - count);
 
         // Binary search insertion point by offset (freeSpans stays strictly sorted by offset)
         int lo = 0;
@@ -81,32 +80,61 @@ public final class BufferArenaAllocator {
         }
 
         int insertIdx = lo;
-        boolean mergedPrev = false;
-        if (insertIdx > 0) {
-            Span prev = freeSpans.get(insertIdx - 1);
-            if (prev.offset + prev.length == offset) {
-                prev.length += count;
-                mergedPrev = true;
-            }
+        Span prev = (insertIdx > 0) ? freeSpans.get(insertIdx - 1) : null;
+        Span next = (insertIdx < freeSpans.size()) ? freeSpans.get(insertIdx) : null;
+
+        // Validate BOTH neighbors BEFORE mutating state so double-free/overlap leaves allocator intact
+        if (prev != null && prev.offset + prev.length > offset) {
+            throw new IllegalStateException(
+                    "Double-free or overlapping free slice: prev=[" + prev.offset + "," + (prev.offset + prev.length)
+                            + "), free=[" + offset + "," + (offset + count) + ")");
+        }
+        if (next != null && offset + count > next.offset) {
+            throw new IllegalStateException(
+                    "Double-free or overlapping free slice: free=[" + offset + "," + (offset + count)
+                            + "), next=[" + next.offset + "," + (next.offset + next.length) + ")");
         }
 
-        if (insertIdx < freeSpans.size()) {
-            Span next = freeSpans.get(insertIdx);
-            if (offset + count == next.offset) {
-                if (mergedPrev) {
-                    freeSpans.get(insertIdx - 1).length += next.length;
-                    freeSpans.remove(insertIdx);
-                } else {
-                    next.offset = offset;
-                    next.length += count;
-                }
-                return;
+        used = Math.max(0, used - count);
+
+        boolean mergedPrev = false;
+        if (prev != null && prev.offset + prev.length == offset) {
+            prev.length += count;
+            mergedPrev = true;
+        }
+
+        if (next != null && offset + count == next.offset) {
+            if (mergedPrev) {
+                prev.length += next.length;
+                freeSpans.remove(insertIdx);
+            } else {
+                next.offset = offset;
+                next.length += count;
             }
+            return;
         }
 
         if (!mergedPrev) {
             freeSpans.add(insertIdx, new Span(offset, count));
         }
+    }
+
+    /**
+     * Returns {@code true} iff at least one contiguous free span has length {@code >= count}.
+     */
+    public boolean hasContiguousSpan(int count) {
+        if (count <= 0) {
+            return true;
+        }
+        if (count > capacity - used) {
+            return false;
+        }
+        for (int i = 0, n = freeSpans.size(); i < n; i++) {
+            if (freeSpans.get(i).length >= count) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public int capacity() {

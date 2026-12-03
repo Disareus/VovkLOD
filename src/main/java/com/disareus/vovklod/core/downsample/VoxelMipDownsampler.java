@@ -16,6 +16,10 @@ public final class VoxelMipDownsampler {
     private VoxelMipDownsampler() {
     }
 
+    public static void clearThreadScratch() {
+        SCRATCH.remove();
+    }
+
     /**
      * Dense {@code (sizeX x sizeY x sizeZ)} voxel volume indexed as {@code (y * sizeZ + z) * sizeX + x}.
      */
@@ -28,7 +32,7 @@ public final class VoxelMipDownsampler {
                 throw new IllegalArgumentException("stride must be a power of 2: " + stride);
             }
             Objects.requireNonNull(voxels, "voxels");
-            int expected = sizeX * sizeY * sizeZ;
+            int expected = Math.multiplyExact(Math.multiplyExact(sizeX, sizeY), sizeZ);
             if (voxels.length != expected) {
                 throw new IllegalArgumentException("Expected " + expected + " voxels, got " + voxels.length);
             }
@@ -89,17 +93,14 @@ public final class VoxelMipDownsampler {
         }
         MipScratch scratch = SCRATCH.get();
         int[] srcVox = sec1x;
-        byte[] srcDrop = scratch.dropA;
-        for (int i = 0; i < VoxelSection.VOLUME; i++) {
-            srcDrop[i] = VoxelSection.isWater(sec1x[i]) ? (byte) 0 : (byte) -1;
-        }
+        // Start with null srcDrop at stride=1: waterDropAt() reads directly from srcVox ONLY for water octets (skips 4096-loop on dry sections!)
+        byte[] srcDrop = null;
 
         int curSide = VoxelSection.SIDE;
         int curStride = 1;
         boolean useA = true;
         while (curStride < targetStride) {
             int nextSide = curSide >>> 1;
-            int nextLen = nextSide * nextSide * nextSide;
             boolean finalStep = (curStride << 1) == targetStride;
             int[] nextVox = finalStep ? dstVoxels : (useA ? scratch.secBufA : scratch.secBufB);
             byte[] nextDrop = finalStep ? dstWaterDrops : (useA ? scratch.dropB : scratch.dropA);
@@ -109,9 +110,6 @@ public final class VoxelMipDownsampler {
             curSide = nextSide;
             curStride <<= 1;
             useA = !useA;
-            if (nextLen == 0) {
-                break;
-            }
         }
     }
 
@@ -119,10 +117,19 @@ public final class VoxelMipDownsampler {
      * Downsamples a full {@link VoxelVolume} (and optional {@code waterTopDrops}) by one {@code 2x2x2} step.
      */
     public static VolumeWithWaterDrops downsampleStepWithWaterDrops(VoxelVolume child, byte[] childWaterDrops) {
-        MipScratch scratch = SCRATCH.get();
+        Objects.requireNonNull(child, "child");
         int childX = child.sizeX();
         int childY = child.sizeY();
         int childZ = child.sizeZ();
+        if ((childX & 1) != 0 || (childY & 1) != 0 || (childZ & 1) != 0) {
+            throw new IllegalArgumentException(
+                    "Child volume dimensions must be even for 2x2x2 MIP: " + childX + "x" + childY + "x" + childZ);
+        }
+        if (childWaterDrops != null && childWaterDrops.length < child.voxels().length) {
+            throw new IllegalArgumentException(
+                    "childWaterDrops length (" + childWaterDrops.length + ") < volume length (" + child.voxels().length + ")");
+        }
+        MipScratch scratch = SCRATCH.get();
         int parentX = childX >>> 1;
         int parentY = childY >>> 1;
         int parentZ = childZ >>> 1;
@@ -280,7 +287,7 @@ public final class VoxelMipDownsampler {
         if (d1 >= 0 && d1 < bestLo) bestLo = d1;
         if (d2 >= 0 && d2 < bestLo) bestLo = d2;
         if (d3 >= 0 && d3 < bestLo) bestLo = d3;
-        return (bestLo < 127) ? (byte) (childStride + bestLo) : (byte) 0;
+        return (bestLo < 127) ? (byte) Math.min(127, childStride + bestLo) : (byte) 0;
     }
 
     private static int waterDropAt(byte[] childDrops, int[] childVox, int idx) {
@@ -403,13 +410,13 @@ public final class VoxelMipDownsampler {
         int[] c = scratch.c;
         int bestBlockId = 0;
         int bestBiomeId = 0;
+        boolean bestSurface = false;
         int bestScore = -1;
         int maxSkyLight = 0;
         int skyExposedSkySum = 0;
         int skyExposedCount = 0;
         int maxBlockLight = 0;
         boolean anySkyExposed = false;
-        boolean anyFoliageOrSurface = false;
 
         // Track up to 8 candidate blocks and their weights without allocating
         int candidateCount = 0;
@@ -422,6 +429,7 @@ public final class VoxelMipDownsampler {
             int biomeId = VoxelSection.biomeId(v);
             boolean skyExp = VoxelSection.isSkyExposed(v);
             boolean surfaceHint = VoxelSection.isFoliageOrSurface(v);
+            int sl = VoxelSection.skyLight(v);
 
             int weight = 1;
             if (i >= 4) {
@@ -430,14 +438,12 @@ public final class VoxelMipDownsampler {
             if (skyExp) {
                 weight += 2; // Sky-exposed top layers (snow, grass, leaves) win over internal stone
                 anySkyExposed = true;
-                skyExposedSkySum += VoxelSection.skyLight(v);
+                skyExposedSkySum += sl;
                 skyExposedCount++;
             }
             if (surfaceHint) {
                 weight += 1;
-                anyFoliageOrSurface = true;
             }
-            int sl = VoxelSection.skyLight(v);
             if (sl > maxSkyLight) {
                 maxSkyLight = sl;
             }
@@ -457,7 +463,17 @@ public final class VoxelMipDownsampler {
                 slot = candidateCount++;
                 scratch.candBlock[slot] = blockId;
                 scratch.candBiome[slot] = biomeId;
+                scratch.candBiomeWeight[slot] = weight;
+                scratch.candSurface[slot] = surfaceHint;
                 scratch.candWeight[slot] = 0;
+            } else {
+                if (weight > scratch.candBiomeWeight[slot]) {
+                    scratch.candBiome[slot] = biomeId;
+                    scratch.candBiomeWeight[slot] = weight;
+                }
+                if (surfaceHint) {
+                    scratch.candSurface[slot] = true;
+                }
             }
             int newWeight = scratch.candWeight[slot] + weight;
             scratch.candWeight[slot] = newWeight;
@@ -465,12 +481,13 @@ public final class VoxelMipDownsampler {
                 bestScore = newWeight;
                 bestBlockId = blockId;
                 bestBiomeId = scratch.candBiome[slot];
+                bestSurface = scratch.candSurface[slot];
             }
         }
 
-        int finalSky = skyExposedCount > 0 ? Math.round((float) skyExposedSkySum / skyExposedCount) : maxSkyLight;
+        int finalSky = skyExposedCount > 0 ? (skyExposedSkySum + (skyExposedCount >>> 1)) / skyExposedCount : maxSkyLight;
         return VoxelSection.pack(
-                bestBlockId, bestBiomeId, finalSky, maxBlockLight, false, anySkyExposed, anyFoliageOrSurface);
+                bestBlockId, bestBiomeId, finalSky, maxBlockLight, false, anySkyExposed, bestSurface);
     }
 
     private static int selectDominantWater(MipScratch scratch) {
@@ -510,7 +527,11 @@ public final class VoxelMipDownsampler {
                 slot = candidateCount++;
                 scratch.candBlock[slot] = blockId;
                 scratch.candBiome[slot] = biomeId;
+                scratch.candBiomeWeight[slot] = weight;
                 scratch.candWeight[slot] = 0;
+            } else if (weight > scratch.candBiomeWeight[slot]) {
+                scratch.candBiome[slot] = biomeId;
+                scratch.candBiomeWeight[slot] = weight;
             }
             int newWeight = scratch.candWeight[slot] + weight;
             scratch.candWeight[slot] = newWeight;
@@ -521,8 +542,8 @@ public final class VoxelMipDownsampler {
             }
         }
 
-        int avgSky = count > 0 ? Math.round((float) skySum / count) : 15;
-        int avgBlock = count > 0 ? Math.round((float) blockSum / count) : 0;
+        int avgSky = count > 0 ? (skySum + (count >>> 1)) / count : 15;
+        int avgBlock = count > 0 ? (blockSum + (count >>> 1)) / count : 0;
         return VoxelSection.pack(bestBlockId, bestBiomeId, avgSky, avgBlock, true, anySkyExposed, false);
     }
 
@@ -530,10 +551,12 @@ public final class VoxelMipDownsampler {
         final int[] c = new int[8];
         final int[] candBlock = new int[8];
         final int[] candBiome = new int[8];
+        final int[] candBiomeWeight = new int[8];
+        final boolean[] candSurface = new boolean[8];
         final int[] candWeight = new int[8];
         final int[] secBufA = new int[8 * 8 * 8];
         final int[] secBufB = new int[4 * 4 * 4];
-        final byte[] dropA = new byte[VoxelSection.VOLUME];
+        final byte[] dropA = new byte[4 * 4 * 4];
         final byte[] dropB = new byte[8 * 8 * 8];
     }
 }

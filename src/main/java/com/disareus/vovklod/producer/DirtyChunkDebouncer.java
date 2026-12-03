@@ -1,12 +1,10 @@
 package com.disareus.vovklod.producer;
 
+import it.unimi.dsi.fastutil.longs.Long2LongLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2LongMap;
+import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import net.minecraft.world.level.ChunkPos;
 
-import java.util.ArrayList;
-import java.util.Iterator;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
@@ -17,6 +15,7 @@ import java.util.function.LongSupplier;
 public final class DirtyChunkDebouncer {
     public static final long DEFAULT_DEBOUNCE_MS = 1000L;
     public static final int DEFAULT_MAX_FLUSHES_PER_TICK = 16;
+    private static final int MAX_PENDING_CHUNKS = 4096;
 
     @FunctionalInterface
     public interface ChunkCoordConsumer {
@@ -26,21 +25,27 @@ public final class DirtyChunkDebouncer {
     private final LongSupplier clockMs;
     private final long debounceMs;
     private final int maxFlushesPerTick;
-    private final Map<Long, Long> dirtyDeadlineByChunk = new LinkedHashMap<>();
+    private final Long2LongLinkedOpenHashMap dirtyDeadlineByChunk = new Long2LongLinkedOpenHashMap(64);
 
     public DirtyChunkDebouncer() {
-        this(System::currentTimeMillis, DEFAULT_DEBOUNCE_MS, DEFAULT_MAX_FLUSHES_PER_TICK);
+        this(() -> System.nanoTime() / 1_000_000L, DEFAULT_DEBOUNCE_MS, DEFAULT_MAX_FLUSHES_PER_TICK);
     }
 
     public DirtyChunkDebouncer(LongSupplier clockMs, long debounceMs, int maxFlushesPerTick) {
         this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
         this.debounceMs = Math.max(0L, debounceMs);
         this.maxFlushesPerTick = Math.max(1, maxFlushesPerTick);
+        this.dirtyDeadlineByChunk.defaultReturnValue(Long.MIN_VALUE);
     }
 
     public synchronized void markDirty(int chunkX, int chunkZ) {
         long key = ChunkPos.asLong(chunkX, chunkZ);
-        dirtyDeadlineByChunk.put(key, clockMs.getAsLong() + debounceMs);
+        long deadline = clockMs.getAsLong() + debounceMs;
+        // Move updated chunk to the tail so entries remain strictly monotonic by deadline (O(ready) tickFlush!)
+        dirtyDeadlineByChunk.putAndMoveToLast(key, deadline);
+        while (dirtyDeadlineByChunk.size() > MAX_PENDING_CHUNKS) {
+            dirtyDeadlineByChunk.removeFirstLong();
+        }
     }
 
     /**
@@ -49,20 +54,25 @@ public final class DirtyChunkDebouncer {
     public int tickFlush(ChunkCoordConsumer recaptureConsumer, ChunkCoordConsumer tileDirtyConsumer) {
         Objects.requireNonNull(recaptureConsumer, "recaptureConsumer");
         long now = clockMs.getAsLong();
-        List<Long> readyKeys = new ArrayList<>(maxFlushesPerTick);
+        long[] readyKeys = new long[maxFlushesPerTick];
+        int readyCount = 0;
 
         synchronized (this) {
-            Iterator<Map.Entry<Long, Long>> it = dirtyDeadlineByChunk.entrySet().iterator();
-            while (it.hasNext() && readyKeys.size() < maxFlushesPerTick) {
-                Map.Entry<Long, Long> entry = it.next();
-                if (now >= entry.getValue()) {
-                    readyKeys.add(entry.getKey());
+            ObjectIterator<Long2LongMap.Entry> it = dirtyDeadlineByChunk.long2LongEntrySet().fastIterator();
+            while (it.hasNext() && readyCount < maxFlushesPerTick) {
+                Long2LongMap.Entry entry = it.next();
+                if (now >= entry.getLongValue()) {
+                    readyKeys[readyCount++] = entry.getLongKey();
                     it.remove();
+                } else {
+                    // Entries are strictly ordered by non-decreasing deadline via putAndMoveToLast
+                    break;
                 }
             }
         }
 
-        for (long key : readyKeys) {
+        for (int i = 0; i < readyCount; i++) {
+            long key = readyKeys[i];
             int cx = ChunkPos.getX(key);
             int cz = ChunkPos.getZ(key);
             recaptureConsumer.accept(cx, cz);
@@ -70,7 +80,7 @@ public final class DirtyChunkDebouncer {
                 tileDirtyConsumer.accept(cx, cz);
             }
         }
-        return readyKeys.size();
+        return readyCount;
     }
 
     /**
@@ -80,7 +90,7 @@ public final class DirtyChunkDebouncer {
         long key = ChunkPos.asLong(chunkX, chunkZ);
         boolean wasDirty;
         synchronized (this) {
-            wasDirty = dirtyDeadlineByChunk.remove(key) != null;
+            wasDirty = dirtyDeadlineByChunk.remove(key) != Long.MIN_VALUE;
         }
         if (wasDirty && recaptureConsumer != null) {
             recaptureConsumer.accept(chunkX, chunkZ);
@@ -93,18 +103,22 @@ public final class DirtyChunkDebouncer {
      */
     public int flushAllSync(BiConsumer<Integer, Integer> recaptureConsumer) {
         Objects.requireNonNull(recaptureConsumer, "recaptureConsumer");
-        List<Long> allKeys;
+        long[] allKeys;
         synchronized (this) {
             if (dirtyDeadlineByChunk.isEmpty()) {
                 return 0;
             }
-            allKeys = new ArrayList<>(dirtyDeadlineByChunk.keySet());
+            allKeys = dirtyDeadlineByChunk.keySet().toLongArray();
             dirtyDeadlineByChunk.clear();
         }
         for (long key : allKeys) {
             recaptureConsumer.accept(ChunkPos.getX(key), ChunkPos.getZ(key));
         }
-        return allKeys.size();
+        return allKeys.length;
+    }
+
+    public synchronized void clear() {
+        dirtyDeadlineByChunk.clear();
     }
 
     public synchronized int pendingCount() {

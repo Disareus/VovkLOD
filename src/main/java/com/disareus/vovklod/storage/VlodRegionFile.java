@@ -19,14 +19,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
-import java.util.List;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
 
@@ -76,6 +76,34 @@ public final class VlodRegionFile {
 
     public static int regionCoord(int chunkCoord) {
         return Math.floorDiv(chunkCoord, REGION_CHUNK_SIDE);
+    }
+
+    /**
+     * Reads only the 1024-slot TOC bitmap from {@code path} into a lock-free 16-long atomic bitset.
+     */
+    public static AtomicLongArray readOccupiedSlotsAtomic(Path path) throws IOException {
+        Objects.requireNonNull(path, "path");
+        AtomicLongArray occupied = new AtomicLongArray(TOC_ENTRIES >>> 6);
+        if (!Files.exists(path)) {
+            return occupied;
+        }
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            long fileSize = channel.size();
+            ParsedRegionHeader header = readAndValidateHeader(channel, fileSize, path, null);
+            if (header == null) {
+                return occupied;
+            }
+            ByteBuffer toc = ByteBuffer.wrap(header.tocBytes).order(ByteOrder.BIG_ENDIAN);
+            for (int slot = 0; slot < TOC_ENTRIES; slot++) {
+                int entryOff = slot * TOC_ENTRY_BYTES;
+                int compressedLen = toc.getInt(entryOff + 4);
+                if (compressedLen != 0) {
+                    int wordIdx = slot >>> 6;
+                    occupied.set(wordIdx, occupied.get(wordIdx) | (1L << (slot & 63)));
+                }
+            }
+        }
+        return occupied;
     }
 
     /**
@@ -204,9 +232,213 @@ public final class VlodRegionFile {
         }
     }
 
+    public record HeaderAndChunk(ParsedRegionHeader header, Optional<VoxelChunkSnapshot> chunk) {
+    }
+
+    /**
+     * Reads and validates header AND extracts one target chunk in a single {@code FileChannel} open (avoids double open on cache miss).
+     */
+    public static Optional<HeaderAndChunk> readRegionHeaderAndChunk(
+            Path path,
+            int chunkX,
+            int chunkZ,
+            Consumer<String> warningLogger) throws IOException {
+        Objects.requireNonNull(path, "path");
+        if (!Files.exists(path)) {
+            return Optional.empty();
+        }
+        int rx = regionCoord(chunkX);
+        int rz = regionCoord(chunkZ);
+        int slot = chunkSlotIndex(chunkX, chunkZ);
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            long fileSize = channel.size();
+            ParsedRegionHeader header = readAndValidateHeader(channel, fileSize, path, warningLogger);
+            if (header == null) {
+                return Optional.empty();
+            }
+            VoxelChunkSnapshot snap = readSlotSnapshot(channel, fileSize, header, rx, rz, slot, path, warningLogger);
+            return Optional.of(new HeaderAndChunk(header, Optional.ofNullable(snap)));
+        }
+    }
+
+    /**
+     * Incrementally patches an existing {@code .vlod} region file with {@code overlay} chunks: preserves existing region
+     * palette IDs (appending only new keys), copies unchanged chunks' raw LZ4-compressed blobs verbatim without
+     * decompression/re-encoding, and writes atomically via a buffered {@code .tmp} file.
+     * Falls back cleanly to {@link #writeRegion} if the file does not exist or its header is invalid.
+     */
+    public static void patchRegion(
+            Path targetPath,
+            Map<Integer, VoxelChunkSnapshot> overlay,
+            Consumer<String> warningLogger) throws IOException {
+        Objects.requireNonNull(targetPath, "targetPath");
+        Objects.requireNonNull(overlay, "overlay");
+        if (!Files.exists(targetPath)) {
+            writeRegion(targetPath, overlay, warningLogger);
+            return;
+        }
+        Path tmpPath = targetPath.resolveSibling(targetPath.getFileName().toString() + ".tmp");
+        Map<Integer, VoxelChunkSnapshot> fallbackFullWrite = null;
+        boolean patchedIntoTmp = false;
+        try {
+            try (FileChannel existingChannel = FileChannel.open(targetPath, StandardOpenOption.READ)) {
+                long existingFileSize = existingChannel.size();
+                ParsedRegionHeader existingHeader = readAndValidateHeader(existingChannel, existingFileSize, targetPath, warningLogger);
+                if (existingHeader == null) {
+                    fallbackFullWrite = overlay;
+                } else {
+                    // Start from existing palettes so all unchanged slots keep exact palette IDs with zero re-encoding!
+                    CanonicalPalette regionBlocks = CanonicalPalette.forBlocks("minecraft:air", warningLogger);
+                    CanonicalPalette regionBiomes = CanonicalPalette.forBiomes("minecraft:plains", warningLogger);
+                    for (String k : existingHeader.blockPalette().snapshotKeysArray()) {
+                        regionBlocks.getOrRegister(k);
+                    }
+                    for (String k : existingHeader.biomePalette().snapshotKeysArray()) {
+                        regionBiomes.getOrRegister(k);
+                    }
+                    IdentityHashMap<CanonicalPalette, int[]> blockMaps = new IdentityHashMap<>(8);
+                    IdentityHashMap<CanonicalPalette, int[]> biomeMaps = new IdentityHashMap<>(8);
+                    for (VoxelChunkSnapshot snap : overlay.values()) {
+                        if (snap == null) {
+                            continue;
+                        }
+                        blockMaps.computeIfAbsent(snap.blockPalette(), p -> buildPaletteMap(p, regionBlocks));
+                        biomeMaps.computeIfAbsent(snap.biomePalette(), p -> buildPaletteMap(p, regionBiomes));
+                    }
+                    // If appending overlay overflowed a palette, fall back to full compaction so dead keys can be reclaimed
+                    if (regionBlocks.hasOverflowed() || regionBiomes.hasOverflowed()) {
+                        Map<Integer, VoxelChunkSnapshot> merged = new HashMap<>();
+                        for (int slot = 0; slot < TOC_ENTRIES; slot++) {
+                            if (overlay.containsKey(slot)) {
+                                continue;
+                            }
+                            VoxelChunkSnapshot s = readSlotSnapshot(existingChannel, existingFileSize, existingHeader, 0, 0, slot, targetPath, warningLogger);
+                            if (s != null) {
+                                merged.put(slot, s);
+                            }
+                        }
+                        merged.putAll(overlay);
+                        fallbackFullWrite = merged;
+                    } else {
+                        byte[] paletteBytes = encodeSplitPalettes(regionBlocks, regionBiomes);
+                        if (paletteBytes.length > MAX_PALETTE_SECTION_BYTES) {
+                            throw new IOException("Palette section exceeds limit: " + paletteBytes.length);
+                        }
+                        long tocOffset = HEADER_BYTES + (long) paletteBytes.length;
+                        long dataStart = tocOffset + TOC_TOTAL_BYTES;
+
+                        Path parent = targetPath.getParent();
+                        if (parent != null) {
+                            Files.createDirectories(parent);
+                        }
+
+                        LZ4Compressor compressor = LZ4.fastCompressor();
+                        CRC32 crc = new CRC32();
+                        byte[] compScratch = new byte[65536];
+                        byte[] copyScratch = new byte[65536];
+                        ByteBuffer writeBuf = ByteBuffer.allocate(131072);
+                        ByteBuffer oldToc = ByteBuffer.wrap(existingHeader.tocBytes()).order(ByteOrder.BIG_ENDIAN);
+                        ByteBuffer newToc = ByteBuffer.allocate(TOC_TOTAL_BYTES).order(ByteOrder.BIG_ENDIAN);
+                        long currentDataOffset = dataStart;
+
+                        try (FileChannel out = FileChannel.open(
+                                tmpPath,
+                                StandardOpenOption.CREATE,
+                                StandardOpenOption.TRUNCATE_EXISTING,
+                                StandardOpenOption.WRITE)) {
+                            // Reserve header + palette + TOC space at front; stream payloads directly at dataStart
+                            out.position(dataStart);
+                            for (int slot = 0; slot < TOC_ENTRIES; slot++) {
+                                VoxelChunkSnapshot snap = overlay.get(slot);
+                                if (snap != null) {
+                                    int[] bMap = blockMaps.get(snap.blockPalette());
+                                    int[] bioMap = biomeMaps.get(snap.biomePalette());
+                                    byte[] raw = encodeChunkPayload(snap, bMap, bioMap);
+                                    if (raw.length > MAX_UNCOMPRESSED_CHUNK_BYTES) {
+                                        throw new IOException("Chunk payload exceeds max limit: " + raw.length);
+                                    }
+                                    crc.reset();
+                                    crc.update(raw, 0, raw.length);
+                                    int chunkCrc = (int) crc.getValue();
+                                    int maxComp = compressor.maxCompressedLength(raw.length);
+                                    if (compScratch.length < maxComp) {
+                                        compScratch = new byte[maxComp];
+                                    }
+                                    int compLen = compressor.compress(raw, 0, raw.length, compScratch, 0, maxComp);
+                                    if (currentDataOffset + compLen > 0xFFFFFFFFL) {
+                                        throw new IOException("Region file exceeds 4 GiB uint32 offset space");
+                                    }
+                                    newToc.putInt((int) currentDataOffset);
+                                    newToc.putInt(compLen);
+                                    newToc.putInt(raw.length);
+                                    newToc.putInt(chunkCrc);
+                                    writeBuffered(out, writeBuf, compScratch, 0, compLen);
+                                    currentDataOffset += compLen;
+                                } else {
+                                    int entryOff = slot * TOC_ENTRY_BYTES;
+                                    long oldOffset = Integer.toUnsignedLong(oldToc.getInt(entryOff));
+                                    long oldCompLen = Integer.toUnsignedLong(oldToc.getInt(entryOff + 4));
+                                    long oldUncompLen = Integer.toUnsignedLong(oldToc.getInt(entryOff + 8));
+                                    int oldCrc = oldToc.getInt(entryOff + 12);
+                                    if (oldCompLen == 0L
+                                            || oldUncompLen == 0L
+                                            || oldUncompLen > MAX_UNCOMPRESSED_CHUNK_BYTES
+                                            || oldOffset < existingHeader.dataStartOffset()
+                                            || oldOffset + oldCompLen > existingFileSize
+                                            || oldCompLen > Integer.MAX_VALUE) {
+                                        newToc.putInt(0);
+                                        newToc.putInt(0);
+                                        newToc.putInt(0);
+                                        newToc.putInt(0);
+                                        continue;
+                                    }
+                                    int compLen = (int) oldCompLen;
+                                    if (currentDataOffset + compLen > 0xFFFFFFFFL) {
+                                        throw new IOException("Region file exceeds 4 GiB uint32 offset space");
+                                    }
+                                    if (copyScratch.length < compLen) {
+                                        copyScratch = new byte[compLen];
+                                    }
+                                    if (!readFully(existingChannel, oldOffset, ByteBuffer.wrap(copyScratch, 0, compLen))) {
+                                        newToc.putInt(0);
+                                        newToc.putInt(0);
+                                        newToc.putInt(0);
+                                        newToc.putInt(0);
+                                        continue;
+                                    }
+                                    newToc.putInt((int) currentDataOffset);
+                                    newToc.putInt(compLen);
+                                    newToc.putInt((int) oldUncompLen);
+                                    newToc.putInt(oldCrc);
+                                    writeBuffered(out, writeBuf, copyScratch, 0, compLen);
+                                    currentDataOffset += compLen;
+                                }
+                            }
+                            flushWriteBuffer(out, writeBuf);
+                            writeHeaderPaletteAndToc(out, paletteBytes, tocOffset, newToc.array(), crc);
+                            patchedIntoTmp = true;
+                        }
+                    }
+                }
+            }
+            // existingChannel is now cleanly closed BEFORE replacing targetPath (Windows NTFS safe!)
+            if (fallbackFullWrite != null) {
+                writeRegion(targetPath, fallbackFullWrite, warningLogger);
+            } else if (patchedIntoTmp) {
+                moveWithWindowsRetry(tmpPath, targetPath);
+            }
+        } finally {
+            try {
+                Files.deleteIfExists(tmpPath);
+            } catch (IOException ignored) {
+                // Best-effort temp cleanup
+            }
+        }
+    }
+
     /**
      * Atomically writes {@code chunksBySlot} (remapping per-snapshot palettes into unified region palettes) via
-     * {@code .tmp} + {@code force(true)} + {@code ATOMIC_MOVE}.
+     * buffered {@code .tmp} write + {@code ATOMIC_MOVE}.
      */
     public static void writeRegion(
             Path targetPath,
@@ -215,81 +447,38 @@ public final class VlodRegionFile {
         Objects.requireNonNull(targetPath, "targetPath");
         Objects.requireNonNull(chunksBySlot, "chunksBySlot");
 
-        Files.createDirectories(targetPath.getParent());
+        Path parent = targetPath.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
 
-        CanonicalPalette regionBlocks = new CanonicalPalette("minecraft:air", warningLogger);
-        CanonicalPalette regionBiomes = new CanonicalPalette("minecraft:plains", warningLogger);
+        CanonicalPalette regionBlocks = CanonicalPalette.forBlocks("minecraft:air", warningLogger);
+        CanonicalPalette regionBiomes = CanonicalPalette.forBiomes("minecraft:plains", warningLogger);
 
-        // Register all palette keys across all snapshots before finalizing header/palette section
+        // Cache palette remappings by identity so chunks sharing the same CanonicalPalette are mapped once instead of 1024x!
+        IdentityHashMap<CanonicalPalette, int[]> blockMaps = new IdentityHashMap<>(8);
+        IdentityHashMap<CanonicalPalette, int[]> biomeMaps = new IdentityHashMap<>(8);
         for (VoxelChunkSnapshot snap : chunksBySlot.values()) {
             if (snap == null) {
                 continue;
             }
-            for (String key : snap.blockPalette().snapshotKeys()) {
-                regionBlocks.getOrRegister(key);
-            }
-            for (String key : snap.biomePalette().snapshotKeys()) {
-                regionBiomes.getOrRegister(key);
-            }
+            blockMaps.computeIfAbsent(snap.blockPalette(), p -> buildPaletteMap(p, regionBlocks));
+            biomeMaps.computeIfAbsent(snap.biomePalette(), p -> buildPaletteMap(p, regionBiomes));
         }
 
         byte[] paletteBytes = encodeSplitPalettes(regionBlocks, regionBiomes);
+        if (paletteBytes.length > MAX_PALETTE_SECTION_BYTES) {
+            throw new IOException("Palette section exceeds limit: " + paletteBytes.length);
+        }
         long tocOffset = HEADER_BYTES + (long) paletteBytes.length;
         long dataStart = tocOffset + TOC_TOTAL_BYTES;
 
         LZ4Compressor compressor = LZ4.fastCompressor();
+        CRC32 crc = new CRC32();
+        byte[] compScratch = new byte[65536];
+        ByteBuffer writeBuf = ByteBuffer.allocate(131072);
         ByteBuffer tocBuffer = ByteBuffer.allocate(TOC_TOTAL_BYTES).order(ByteOrder.BIG_ENDIAN);
-        List<byte[]> compressedPayloads = new ArrayList<>();
         long currentDataOffset = dataStart;
-
-        for (int slot = 0; slot < TOC_ENTRIES; slot++) {
-            VoxelChunkSnapshot snap = chunksBySlot.get(slot);
-            if (snap == null) {
-                tocBuffer.putInt(0);
-                tocBuffer.putInt(0);
-                tocBuffer.putInt(0);
-                tocBuffer.putInt(0);
-                continue;
-            }
-
-            byte[] raw = encodeChunkPayload(snap, regionBlocks, regionBiomes);
-            if (raw.length > MAX_UNCOMPRESSED_CHUNK_BYTES) {
-                throw new IOException("Chunk payload exceeds max limit: " + raw.length);
-            }
-            int chunkCrc = crc32(raw, 0, raw.length);
-            byte[] compressed = compressor.compress(raw);
-
-            if (currentDataOffset + compressed.length > 0xFFFFFFFFL) {
-                throw new IOException("Region file exceeds 4 GiB uint32 offset space");
-            }
-
-            tocBuffer.putInt((int) currentDataOffset);
-            tocBuffer.putInt(compressed.length);
-            tocBuffer.putInt(raw.length);
-            tocBuffer.putInt(chunkCrc);
-            compressedPayloads.add(compressed);
-            currentDataOffset += compressed.length;
-        }
-
-        byte[] tocBytes = tocBuffer.array();
-        ByteBuffer headerPrefix = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN);
-        headerPrefix.putInt(MAGIC);
-        headerPrefix.putShort((short) SCHEMA_VERSION);
-        headerPrefix.putShort((short) 0);
-        headerPrefix.putInt(paletteBytes.length);
-        headerPrefix.putInt((int) tocOffset);
-        byte[] prefixBytes = headerPrefix.array();
-
-        CRC32 headerCrc = new CRC32();
-        headerCrc.update(prefixBytes);
-        headerCrc.update(paletteBytes);
-        headerCrc.update(tocBytes);
-        int headerCrcVal = (int) headerCrc.getValue();
-
-        ByteBuffer fullHeader = ByteBuffer.allocate(HEADER_BYTES).order(ByteOrder.BIG_ENDIAN);
-        fullHeader.put(prefixBytes);
-        fullHeader.putInt(headerCrcVal);
-        fullHeader.flip();
 
         Path tmpPath = targetPath.resolveSibling(targetPath.getFileName().toString() + ".tmp");
         try {
@@ -298,13 +487,45 @@ public final class VlodRegionFile {
                     StandardOpenOption.CREATE,
                     StandardOpenOption.TRUNCATE_EXISTING,
                     StandardOpenOption.WRITE)) {
-                writeFully(channel, fullHeader);
-                writeFully(channel, ByteBuffer.wrap(paletteBytes));
-                writeFully(channel, ByteBuffer.wrap(tocBytes));
-                for (byte[] payload : compressedPayloads) {
-                    writeFully(channel, ByteBuffer.wrap(payload));
+                channel.position(dataStart);
+                for (int slot = 0; slot < TOC_ENTRIES; slot++) {
+                    VoxelChunkSnapshot snap = chunksBySlot.get(slot);
+                    if (snap == null) {
+                        tocBuffer.putInt(0);
+                        tocBuffer.putInt(0);
+                        tocBuffer.putInt(0);
+                        tocBuffer.putInt(0);
+                        continue;
+                    }
+
+                    int[] bMap = blockMaps.get(snap.blockPalette());
+                    int[] bioMap = biomeMaps.get(snap.biomePalette());
+                    byte[] raw = encodeChunkPayload(snap, bMap, bioMap);
+                    if (raw.length > MAX_UNCOMPRESSED_CHUNK_BYTES) {
+                        throw new IOException("Chunk payload exceeds max limit: " + raw.length);
+                    }
+                    crc.reset();
+                    crc.update(raw, 0, raw.length);
+                    int chunkCrc = (int) crc.getValue();
+                    int maxComp = compressor.maxCompressedLength(raw.length);
+                    if (compScratch.length < maxComp) {
+                        compScratch = new byte[maxComp];
+                    }
+                    int compLen = compressor.compress(raw, 0, raw.length, compScratch, 0, maxComp);
+
+                    if (currentDataOffset + compLen > 0xFFFFFFFFL) {
+                        throw new IOException("Region file exceeds 4 GiB uint32 offset space");
+                    }
+
+                    tocBuffer.putInt((int) currentDataOffset);
+                    tocBuffer.putInt(compLen);
+                    tocBuffer.putInt(raw.length);
+                    tocBuffer.putInt(chunkCrc);
+                    writeBuffered(channel, writeBuf, compScratch, 0, compLen);
+                    currentDataOffset += compLen;
                 }
-                channel.force(true);
+                flushWriteBuffer(channel, writeBuf);
+                writeHeaderPaletteAndToc(channel, paletteBytes, tocOffset, tocBuffer.array(), crc);
             }
             moveWithWindowsRetry(tmpPath, targetPath);
         } finally {
@@ -313,6 +534,59 @@ public final class VlodRegionFile {
             } catch (IOException ignored) {
                 // Best-effort temp cleanup
             }
+        }
+    }
+
+    private static void writeHeaderPaletteAndToc(
+            FileChannel channel,
+            byte[] paletteBytes,
+            long tocOffset,
+            byte[] tocBytes,
+            CRC32 crc) throws IOException {
+        ByteBuffer headerPrefix = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN);
+        headerPrefix.putInt(MAGIC);
+        headerPrefix.putShort((short) SCHEMA_VERSION);
+        headerPrefix.putShort((short) 0);
+        headerPrefix.putInt(paletteBytes.length);
+        headerPrefix.putInt((int) tocOffset);
+        byte[] prefixBytes = headerPrefix.array();
+
+        crc.reset();
+        crc.update(prefixBytes);
+        crc.update(paletteBytes);
+        crc.update(tocBytes);
+        int headerCrcVal = (int) crc.getValue();
+
+        ByteBuffer fullHeader = ByteBuffer.allocate(HEADER_BYTES).order(ByteOrder.BIG_ENDIAN);
+        fullHeader.put(prefixBytes);
+        fullHeader.putInt(headerCrcVal);
+        fullHeader.flip();
+
+        channel.position(0L);
+        writeFully(channel, fullHeader);
+        writeFully(channel, ByteBuffer.wrap(paletteBytes));
+        writeFully(channel, ByteBuffer.wrap(tocBytes));
+    }
+
+    private static void writeBuffered(
+            FileChannel channel, ByteBuffer writeBuf, byte[] data, int off, int len) throws IOException {
+        if (len <= writeBuf.remaining()) {
+            writeBuf.put(data, off, len);
+            return;
+        }
+        flushWriteBuffer(channel, writeBuf);
+        if (len <= writeBuf.capacity()) {
+            writeBuf.put(data, off, len);
+        } else {
+            writeFully(channel, ByteBuffer.wrap(data, off, len));
+        }
+    }
+
+    private static void flushWriteBuffer(FileChannel channel, ByteBuffer writeBuf) throws IOException {
+        if (writeBuf.position() > 0) {
+            writeBuf.flip();
+            writeFully(channel, writeBuf);
+            writeBuf.clear();
         }
     }
 
@@ -386,8 +660,8 @@ public final class VlodRegionFile {
             return null;
         }
 
-        CanonicalPalette blockPalette = new CanonicalPalette("minecraft:air", warningLogger);
-        CanonicalPalette biomePalette = new CanonicalPalette("minecraft:plains", warningLogger);
+        CanonicalPalette blockPalette = CanonicalPalette.forBlocks("minecraft:air", warningLogger);
+        CanonicalPalette biomePalette = CanonicalPalette.forBiomes("minecraft:plains", warningLogger);
         if (!decodeSplitPalettes(paletteBytes, blockPalette, biomePalette, warningLogger, path)) {
             return null;
         }
@@ -455,24 +729,24 @@ public final class VlodRegionFile {
     }
 
     private static byte[] encodeSplitPalettes(CanonicalPalette blocks, CanonicalPalette biomes) throws IOException {
-        List<String> blockKeys = blocks.snapshotKeys();
-        List<String> biomeKeys = biomes.snapshotKeys();
-        if (blockKeys.size() > CanonicalPalette.MAX_ENTRIES || biomeKeys.size() > CanonicalPalette.MAX_ENTRIES) {
+        String[] blockKeys = blocks.snapshotKeysArray();
+        String[] biomeKeys = biomes.snapshotKeysArray();
+        if (blockKeys.length > CanonicalPalette.MAX_ENTRIES || biomeKeys.length > CanonicalPalette.MAX_ENTRIES) {
             throw new IOException("Palette size exceeds uint16 cap");
         }
 
         int totalSize = 4;
-        byte[][] blockUtf8 = new byte[blockKeys.size()][];
-        for (int i = 0; i < blockKeys.size(); i++) {
-            blockUtf8[i] = blockKeys.get(i).getBytes(StandardCharsets.UTF_8);
+        byte[][] blockUtf8 = new byte[blockKeys.length][];
+        for (int i = 0; i < blockKeys.length; i++) {
+            blockUtf8[i] = blockKeys[i].getBytes(StandardCharsets.UTF_8);
             if (blockUtf8[i].length > 65_535) {
                 throw new IOException("Palette key UTF-8 length exceeds 65535");
             }
             totalSize += 2 + blockUtf8[i].length;
         }
-        byte[][] biomeUtf8 = new byte[biomeKeys.size()][];
-        for (int i = 0; i < biomeKeys.size(); i++) {
-            biomeUtf8[i] = biomeKeys.get(i).getBytes(StandardCharsets.UTF_8);
+        byte[][] biomeUtf8 = new byte[biomeKeys.length][];
+        for (int i = 0; i < biomeKeys.length; i++) {
+            biomeUtf8[i] = biomeKeys[i].getBytes(StandardCharsets.UTF_8);
             if (biomeUtf8[i].length > 65_535) {
                 throw new IOException("Palette key UTF-8 length exceeds 65535");
             }
@@ -480,12 +754,12 @@ public final class VlodRegionFile {
         }
 
         ByteBuffer buf = ByteBuffer.allocate(totalSize).order(ByteOrder.BIG_ENDIAN);
-        buf.putShort((short) blockKeys.size());
+        buf.putShort((short) blockKeys.length);
         for (byte[] entry : blockUtf8) {
             buf.putShort((short) entry.length);
             buf.put(entry);
         }
-        buf.putShort((short) biomeKeys.size());
+        buf.putShort((short) biomeKeys.length);
         for (byte[] entry : biomeUtf8) {
             buf.putShort((short) entry.length);
             buf.put(entry);
@@ -537,19 +811,17 @@ public final class VlodRegionFile {
                 warn(warningLogger, "Truncated palette string in " + path);
                 return false;
             }
-            byte[] strBytes = new byte[len];
-            buf.get(strBytes);
-            target.getOrRegister(new String(strBytes, StandardCharsets.UTF_8));
+            int strPos = buf.position();
+            buf.position(strPos + len);
+            target.getOrRegister(new String(buf.array(), buf.arrayOffset() + strPos, len, StandardCharsets.UTF_8));
         }
         return true;
     }
 
     private static byte[] encodeChunkPayload(
             VoxelChunkSnapshot snap,
-            CanonicalPalette regionBlocks,
-            CanonicalPalette regionBiomes) {
-        int[] blockMap = buildPaletteMap(snap.blockPalette(), regionBlocks);
-        int[] biomeMap = buildPaletteMap(snap.biomePalette(), regionBiomes);
+            int[] blockMap,
+            int[] biomeMap) {
 
         int nonEmptyCount = snap.nonEmptySectionCount();
         int sectionCount = snap.sectionCount();
@@ -708,8 +980,9 @@ public final class VlodRegionFile {
                     return null;
                 }
                 int localCount = Short.toUnsignedInt(buf.getShort());
+                int maxLocal = (mode == SECTION_MODE_PALETTED_BYTE) ? 256 : VoxelSection.VOLUME;
                 int indexBytes = (mode == SECTION_MODE_PALETTED_BYTE) ? VoxelSection.VOLUME : VoxelSection.VOLUME * 2;
-                if (localCount == 0 || localCount > VoxelSection.VOLUME
+                if (localCount == 0 || localCount > maxLocal
                         || buf.remaining() < (localCount * 4L) + indexBytes) {
                     warn(warningLogger, "Invalid paletted section length slot=" + slot + " in " + path);
                     return null;
@@ -775,35 +1048,37 @@ public final class VlodRegionFile {
     }
 
     private static int remapVoxel(int voxel, int[] blockMap, int[] biomeMap) {
-        int srcBlock = VoxelSection.blockId(voxel);
-        if (srcBlock <= 0) {
-            return 0;
-        }
-        int dstBlock = srcBlock < blockMap.length ? blockMap[srcBlock] : 0;
-        if (dstBlock <= 0) {
-            return 0;
-        }
-        int srcBiome = VoxelSection.biomeId(voxel);
-        int dstBiome = srcBiome < biomeMap.length ? biomeMap[srcBiome] : 0;
-        return VoxelSection.pack(
-                dstBlock,
-                dstBiome,
-                VoxelSection.skyLight(voxel),
-                VoxelSection.blockLight(voxel),
-                VoxelSection.isWater(voxel),
-                VoxelSection.isSkyExposed(voxel),
-                VoxelSection.isFoliageOrSurface(voxel));
+        return VoxelSection.remapSingleVoxel(voxel, blockMap, biomeMap);
     }
 
     private static void moveWithWindowsRetry(Path src, Path dst) throws IOException {
         IOException lastEx = null;
+        boolean atomicSupported = true;
         for (int attempt = 1; attempt <= MOVE_MAX_ATTEMPTS; attempt++) {
             try {
-                Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                if (atomicSupported) {
+                    Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } else {
+                    Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING);
+                }
                 return;
             } catch (AtomicMoveNotSupportedException ex) {
-                Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING);
-                return;
+                atomicSupported = false;
+                try {
+                    Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING);
+                    return;
+                } catch (FileSystemException fse) {
+                    lastEx = fse;
+                    if (attempt == MOVE_MAX_ATTEMPTS) {
+                        throw fse;
+                    }
+                    try {
+                        Thread.sleep(MOVE_RETRY_SLEEP_MS * attempt);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw fse;
+                    }
+                }
             } catch (FileSystemException ex) {
                 lastEx = ex;
                 if (attempt == MOVE_MAX_ATTEMPTS) {

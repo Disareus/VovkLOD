@@ -4,6 +4,7 @@ import com.disareus.vovklod.core.model.CanonicalPalette;
 import com.disareus.vovklod.core.model.VoxelChunkSnapshot;
 import com.disareus.vovklod.core.model.VoxelSection;
 import it.unimi.dsi.fastutil.longs.LongArrays;
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -34,7 +35,9 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -45,6 +48,42 @@ import java.util.function.LongSupplier;
  */
 public final class LiveChunkSnapshotExtractor {
     public static final long DEFAULT_TICK_BUDGET_NANOS = 4_000_000L; // 4.0 ms/tick for fast Elytra flights
+    private static final int MAX_CAPTURED_CHUNKS = 16384;
+    // Shared immutable zero DataLayer distinguishing pitch-black sections (light=0) from missing light engine (null)
+    private static final DataLayer ZERO_LAYER = new DataLayer(0);
+    private static final ConcurrentHashMap<BlockState, CachedBlockInfo> GLOBAL_BLOCK_CACHE = new ConcurrentHashMap<>(1024);
+    private static final ThreadLocal<ExtractScratch> EXTRACT_SCRATCH = ThreadLocal.withInitial(ExtractScratch::new);
+
+    private record CachedBlockInfo(
+            BlockCategory category,
+            String blockKey,
+            int lightEmission,
+            boolean surfaceHint,
+            boolean canopyHint) {
+    }
+
+    private static CachedBlockInfo lookupBlockInfo(BlockState state) {
+        CachedBlockInfo info = GLOBAL_BLOCK_CACHE.get(state);
+        if (info != null) {
+            return info;
+        }
+        BlockCategory cat = classifyBlock(state);
+        if (cat == BlockCategory.IGNORED_NON_SOLID) {
+            info = new CachedBlockInfo(cat, "", 0, false, false);
+        } else {
+            String key = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+            int emission = state.getLightEmission(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            info = new CachedBlockInfo(cat, key, emission, isSurfaceOrFoliageBlock(key), isCanopyBlock(key));
+        }
+        if (GLOBAL_BLOCK_CACHE.size() < 32768) {
+            GLOBAL_BLOCK_CACHE.putIfAbsent(state, info);
+        }
+        return info;
+    }
+
+    public static void clearThreadScratch() {
+        EXTRACT_SCRATCH.remove();
+    }
 
     public enum BlockCategory {
         OPAQUE_WATER,
@@ -90,7 +129,7 @@ public final class LiveChunkSnapshotExtractor {
     private final Consumer<VoxelChunkSnapshot> onSnapshotReady;
     private final LongSupplier nanoClock;
     private final LongOpenHashSet pendingUncaptured = new LongOpenHashSet();
-    private final LongOpenHashSet capturedChunks = new LongOpenHashSet();
+    private final LongLinkedOpenHashSet capturedChunks = new LongLinkedOpenHashSet(4096);
     private final AtomicLong burstUnloadDrops = new AtomicLong();
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
@@ -182,12 +221,68 @@ public final class LiveChunkSnapshotExtractor {
             }
             submitChunkCopy(level, cx, cz, chunk);
             synchronized (this) {
-                capturedChunks.add(key);
-                if (capturedChunks.size() > 16384) {
-                    capturedChunks.removeIf(k -> chebyshev(ChunkPos.getX(k), ChunkPos.getZ(k), camChunkX, camChunkZ) > 192);
+                capturedChunks.addAndMoveToLast(key);
+                if (capturedChunks.size() > MAX_CAPTURED_CHUNKS) {
+                    capturedChunks.removeFirstLong();
                 }
             }
             processed++;
+        }
+        return processed;
+    }
+
+    /**
+     * Synchronously captures a single live chunk on the calling thread (used on dirty chunk unload &amp; session shutdown
+     * so player edits inside the debounce window are guaranteed persisted before {@code ClientLevel} unloads).
+     */
+    public void captureChunkNowSync(ClientLevel level, LevelChunk chunk) {
+        if (closed.get() || level == null || chunk == null) {
+            return;
+        }
+        ChunkPos pos = chunk.getPos();
+        int cx = pos.x;
+        int cz = pos.z;
+        long key = ChunkPos.asLong(cx, cz);
+        synchronized (this) {
+            pendingUncaptured.remove(key);
+        }
+        List<SectionCopy> copies = copyClientSections(level, cx, cz, chunk);
+        VoxelChunkSnapshot snapshot = extractSnapshot(cx, cz, chunk.getMinSection(), chunk.getSections().length, copies);
+        if (!closed.get()) {
+            onSnapshotReady.accept(snapshot);
+        }
+        synchronized (this) {
+            capturedChunks.addAndMoveToLast(key);
+            if (capturedChunks.size() > MAX_CAPTURED_CHUNKS) {
+                capturedChunks.removeFirstLong();
+            }
+        }
+    }
+
+    /**
+     * Synchronously captures all pending chunks on the calling thread prior to {@code ClientLevel} teardown.
+     */
+    public int drainPendingSync(ClientLevel level) {
+        if (closed.get() || level == null) {
+            return 0;
+        }
+        long[] keys;
+        synchronized (this) {
+            if (pendingUncaptured.isEmpty()) {
+                return 0;
+            }
+            keys = pendingUncaptured.toLongArray();
+            pendingUncaptured.clear();
+        }
+        int processed = 0;
+        for (long key : keys) {
+            int cx = ChunkPos.getX(key);
+            int cz = ChunkPos.getZ(key);
+            LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+            if (chunk != null) {
+                captureChunkNowSync(level, chunk);
+                processed++;
+            }
         }
         return processed;
     }
@@ -254,18 +349,22 @@ public final class LiveChunkSnapshotExtractor {
             }
         }
 
-        workerPool.execute(() -> {
-            if (closed.get()) {
-                return;
-            }
-            VoxelChunkSnapshot snapshot = extractSnapshot(cx, cz, minSectionY, sectionCount, nonEmptyCopies);
-            if (!closed.get()) {
-                callback.accept(snapshot);
-            }
-        });
+        try {
+            workerPool.execute(() -> {
+                if (closed.get()) {
+                    return;
+                }
+                VoxelChunkSnapshot snapshot = extractSnapshot(cx, cz, minSectionY, sectionCount, nonEmptyCopies);
+                if (!closed.get()) {
+                    callback.accept(snapshot);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Worker pool shutting down
+        }
     }
 
-    private void submitChunkCopy(ClientLevel level, int cx, int cz, LevelChunk chunk) {
+    private static List<SectionCopy> copyClientSections(ClientLevel level, int cx, int cz, LevelChunk chunk) {
         LevelChunkSection[] chunkSections = chunk.getSections();
         int minSectionY = chunk.getMinSection();
         int sectionCount = chunkSections.length;
@@ -273,16 +372,22 @@ public final class LiveChunkSnapshotExtractor {
         List<SectionCopy> nonEmptyCopies = new ArrayList<>();
         SectionLookupCache lookupCache = new SectionLookupCache();
 
+        // Deduplicate DataLayer copies across adjacent sections (cuts 3x redundant 2KB copies + SectionPos allocs to 1x!)
+        DataLayer[] skyCache = lightEngine != null ? new DataLayer[sectionCount + 2] : null;
+        boolean[] skyFetched = lightEngine != null ? new boolean[sectionCount + 2] : null;
+        DataLayer[] blockCache = lightEngine != null ? new DataLayer[sectionCount + 2] : null;
+        boolean[] blockFetched = lightEngine != null ? new boolean[sectionCount + 2] : null;
+
         for (int i = 0; i < sectionCount; i++) {
             LevelChunkSection section = chunkSections[i];
             if (section != null && !section.hasOnlyAir()) {
                 int secY = minSectionY + i;
-                DataLayer skyLayer = copyDataLayer(lightEngine, LightLayer.SKY, cx, secY, cz);
-                DataLayer skyLayerAbove = copyDataLayer(lightEngine, LightLayer.SKY, cx, secY + 1, cz);
-                DataLayer skyLayerBelow = copyDataLayer(lightEngine, LightLayer.SKY, cx, secY - 1, cz);
-                DataLayer blockLayer = copyDataLayer(lightEngine, LightLayer.BLOCK, cx, secY, cz);
-                DataLayer blockLayerAbove = copyDataLayer(lightEngine, LightLayer.BLOCK, cx, secY + 1, cz);
-                DataLayer blockLayerBelow = copyDataLayer(lightEngine, LightLayer.BLOCK, cx, secY - 1, cz);
+                DataLayer skyLayer = getCachedDataLayer(lightEngine, LightLayer.SKY, cx, secY, cz, i + 1, skyCache, skyFetched);
+                DataLayer skyLayerAbove = getCachedDataLayer(lightEngine, LightLayer.SKY, cx, secY + 1, cz, i + 2, skyCache, skyFetched);
+                DataLayer skyLayerBelow = getCachedDataLayer(lightEngine, LightLayer.SKY, cx, secY - 1, cz, i, skyCache, skyFetched);
+                DataLayer blockLayer = getCachedDataLayer(lightEngine, LightLayer.BLOCK, cx, secY, cz, i + 1, blockCache, blockFetched);
+                DataLayer blockLayerAbove = getCachedDataLayer(lightEngine, LightLayer.BLOCK, cx, secY + 1, cz, i + 2, blockCache, blockFetched);
+                DataLayer blockLayerBelow = getCachedDataLayer(lightEngine, LightLayer.BLOCK, cx, secY - 1, cz, i, blockCache, blockFetched);
                 nonEmptyCopies.add(new SectionCopy(
                         secY,
                         section.getStates().copy(),
@@ -296,16 +401,46 @@ public final class LiveChunkSnapshotExtractor {
                         lookupCache));
             }
         }
+        return nonEmptyCopies;
+    }
 
-        workerPool.execute(() -> {
-            if (closed.get()) {
-                return;
-            }
-            VoxelChunkSnapshot snapshot = extractSnapshot(cx, cz, minSectionY, sectionCount, nonEmptyCopies);
-            if (!closed.get()) {
-                onSnapshotReady.accept(snapshot);
-            }
-        });
+    private void submitChunkCopy(ClientLevel level, int cx, int cz, LevelChunk chunk) {
+        int minSectionY = chunk.getMinSection();
+        int sectionCount = chunk.getSections().length;
+        List<SectionCopy> nonEmptyCopies = copyClientSections(level, cx, cz, chunk);
+
+        try {
+            workerPool.execute(() -> {
+                if (closed.get()) {
+                    return;
+                }
+                VoxelChunkSnapshot snapshot = extractSnapshot(cx, cz, minSectionY, sectionCount, nonEmptyCopies);
+                if (!closed.get()) {
+                    onSnapshotReady.accept(snapshot);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Worker pool shutting down
+        }
+    }
+
+    private static DataLayer getCachedDataLayer(
+            LevelLightEngine lightEngine,
+            LightLayer layer,
+            int cx,
+            int secY,
+            int cz,
+            int cacheIdx,
+            DataLayer[] cache,
+            boolean[] fetched) {
+        if (lightEngine == null) {
+            return null;
+        }
+        if (!fetched[cacheIdx]) {
+            fetched[cacheIdx] = true;
+            cache[cacheIdx] = copyDataLayer(lightEngine, layer, cx, secY, cz);
+        }
+        return cache[cacheIdx];
     }
 
     private static DataLayer copyDataLayer(
@@ -314,7 +449,8 @@ public final class LiveChunkSnapshotExtractor {
             return null;
         }
         DataLayer dl = lightEngine.getLayerListener(layer).getDataLayerData(SectionPos.of(cx, secY, cz));
-        return (dl != null && !dl.isEmpty()) ? dl.copy() : null;
+        // Empty/null DataLayer on a live light engine means uniformly light level 0 (pitch-black cave), NOT "no light engine"!
+        return (dl != null && !dl.isEmpty()) ? dl.copy() : ZERO_LAYER;
     }
 
     /**
@@ -323,15 +459,30 @@ public final class LiveChunkSnapshotExtractor {
      * trapdoors, fences, walls, flower pots, panes, signs, etc.) -> IGNORED_NON_SOLID so they never bloat into 1x1 cubes.
      */
     public static BlockCategory classifyBlock(BlockState state) {
+        if (state.isAir()) {
+            return BlockCategory.IGNORED_NON_SOLID;
+        }
         if (state.getFluidState().is(FluidTags.WATER)) {
             return BlockCategory.OPAQUE_WATER;
         }
         if (state.getFluidState().is(FluidTags.LAVA)
                 || state.is(Blocks.SNOW)
                 || state.is(Blocks.POWDER_SNOW)
+                || state.is(Blocks.ICE)
+                || state.is(Blocks.PACKED_ICE)
+                || state.is(Blocks.BLUE_ICE)
+                || state.is(Blocks.FROSTED_ICE)
+                || state.is(Blocks.GLASS)
+                || state.is(Blocks.TINTED_GLASS)
                 || state.is(BlockTags.LEAVES)
                 || state.is(BlockTags.SLABS)
                 || state.is(BlockTags.STAIRS)
+                || state.is(BlockTags.WALLS)
+                || state.is(BlockTags.FENCES)
+                || state.is(BlockTags.FENCE_GATES)
+                || state.is(BlockTags.DOORS)
+                || state.is(BlockTags.TRAPDOORS)
+                || state.is(BlockTags.CAMPFIRES)
                 || state.is(Blocks.DIRT_PATH)
                 || state.is(Blocks.FARMLAND)
                 || state.is(Blocks.SOUL_SAND)
@@ -369,8 +520,8 @@ public final class LiveChunkSnapshotExtractor {
             int minSectionY,
             int sectionCount,
             List<? extends SectionSource> sections) {
-        CanonicalPalette blockPalette = new CanonicalPalette("minecraft:air");
-        CanonicalPalette biomePalette = new CanonicalPalette("minecraft:plains");
+        CanonicalPalette blockPalette = CanonicalPalette.forBlocks("minecraft:air");
+        CanonicalPalette biomePalette = CanonicalPalette.forBiomes("minecraft:plains");
         if (sections == null || sections.isEmpty()) {
             return VoxelChunkSnapshot.empty(chunkX, chunkZ, minSectionY, sectionCount);
         }
@@ -380,24 +531,32 @@ public final class LiveChunkSnapshotExtractor {
             bySecY.put(src.sectionY(), src);
         }
 
-        boolean[] surfaceHints = new boolean[4096];
-        boolean[] canopyHints = new boolean[4096];
-        Object2IntOpenHashMap<String> localBlockIds = new Object2IntOpenHashMap<>(64);
-        localBlockIds.defaultReturnValue(-1);
-        Object2IntOpenHashMap<String> localBiomeIds = new Object2IntOpenHashMap<>(16);
-        localBiomeIds.defaultReturnValue(-1);
+        ExtractScratch scratch = EXTRACT_SCRATCH.get();
+        boolean[] surfaceHints = scratch.surfaceHints;
+        boolean[] canopyHints = scratch.canopyHints;
+        Object2IntOpenHashMap<String> localBlockIds = scratch.localBlockIds;
+        Object2IntOpenHashMap<String> localBiomeIds = scratch.localBiomeIds;
+        int[] sectionVoxels = scratch.sectionVoxels;
+        int[] quartBiomeIds = scratch.quartBiomeIds;
+        boolean[] skyOpen = scratch.skyOpen;
+        int[] solidGroundTopY = scratch.solidGroundTopY;
+
+        localBlockIds.clear();
+        localBiomeIds.clear();
+        Arrays.fill(skyOpen, true);
+        Arrays.fill(solidGroundTopY, Integer.MIN_VALUE);
+
         VoxelSection[] finalSections = new VoxelSection[sectionCount];
         Arrays.fill(finalSections, VoxelSection.EMPTY);
-        int[] sectionVoxels = new int[VoxelSection.VOLUME];
-        boolean[] skyOpen = new boolean[256];
-        Arrays.fill(skyOpen, true);
-        int[] solidGroundTopY = new int[256];
-        Arrays.fill(solidGroundTopY, Integer.MIN_VALUE);
 
         int stoneSealId = blockPalette.getOrRegister("minecraft:stone");
         int deepslateSealId = blockPalette.getOrRegister("minecraft:deepslate");
         localBlockIds.put("minecraft:stone", stoneSealId);
         localBlockIds.put("minecraft:deepslate", deepslateSealId);
+        surfaceHints[stoneSealId] = false;
+        canopyHints[stoneSealId] = false;
+        surfaceHints[deepslateSealId] = false;
+        canopyHints[deepslateSealId] = false;
 
         // Traverse top-to-bottom across sections so SKY_EXPOSED and cave-sealing propagate accurately per (lx, lz) column
         for (int si = sectionCount - 1; si >= 0; si--) {
@@ -415,56 +574,102 @@ public final class LiveChunkSnapshotExtractor {
             SectionSource aboveSec = bySecY.get(secY + 1);
             SectionSource belowSec = bySecY.get(secY - 1);
 
+            // Pre-resolve the 64 (4x4x4) biome quart IDs once per section instead of 4096 lookups/section!
+            for (int qy = 0; qy < 4; qy++) {
+                int qyBase = qy << 4;
+                for (int qz = 0; qz < 4; qz++) {
+                    int qzBase = qyBase | (qz << 2);
+                    for (int qx = 0; qx < 4; qx++) {
+                        String biomeKey = src.biomeKeyQuart(qx, qy, qz);
+                        int bioId = localBiomeIds.getInt(biomeKey);
+                        if (bioId < 0) {
+                            bioId = biomePalette.getOrRegister(biomeKey);
+                            localBiomeIds.put(biomeKey, bioId);
+                        }
+                        quartBiomeIds[qzBase | qx] = bioId;
+                    }
+                }
+            }
+
             boolean anyNonAir = false;
+            SectionCopy directCopy = (src instanceof SectionCopy sc) ? sc : null;
+            PalettedContainer<BlockState> directStates = directCopy != null ? directCopy.states() : null;
 
-            for (int lz = 0; lz < 16; lz++) {
-                int qz = lz >> 2;
-                for (int lx = 0; lx < 16; lx++) {
-                    int qx = lx >> 2;
-                    int colIdx = (lz << 4) | lx;
-                    boolean colSkyOpen = skyOpen[colIdx];
-                    int colGroundTop = solidGroundTopY[colIdx];
+            // Sequential stride-1 loop order: ly (15..0) -> lz (0..15) -> lx (0..15) matches VoxelSection & DataLayer layout!
+            for (int ly = 15; ly >= 0; ly--) {
+                int worldY = secBaseWorldY + ly;
+                int yOff = ly << 8;
+                int qyBase = (ly >> 2) << 4;
+                for (int lz = 0; lz < 16; lz++) {
+                    int colRow = lz << 4;
+                    int yzOff = yOff | colRow;
+                    int qyzBase = qyBase | ((lz >> 2) << 2);
+                    for (int lx = 0; lx < 16; lx++) {
+                        int colIdx = colRow | lx;
+                        BlockCategory cat;
+                        String blockKey;
+                        int selfEmission;
+                        boolean isSurfaceHint;
+                        boolean isCanopyHint;
 
-                    for (int ly = 15; ly >= 0; ly--) {
-                        int worldY = secBaseWorldY + ly;
-                        BlockCategory cat = src.classify(lx, ly, lz);
-                        if (cat == BlockCategory.IGNORED_NON_SOLID) {
-                            // Seal enclosed underground caves so high-altitude rendering never X-rays caves & VRAM drops ~60%
-                            if (colGroundTop != Integer.MIN_VALUE && shouldSealCaveAir(src, lx, ly, lz, worldY, colGroundTop)) {
-                                int sealBlk = (worldY < 0) ? deepslateSealId : stoneSealId;
-                                sectionVoxels[VoxelSection.index(lx, ly, lz)] = VoxelSection.pack(
-                                        sealBlk, 0, 4, 0, false, false, false);
-                                anyNonAir = true;
+                        if (directStates != null) {
+                            // Single PalettedContainer.get() per voxel (replaces 3-9x redundant bit-unpacking!)
+                            CachedBlockInfo info = lookupBlockInfo(directStates.get(lx, ly, lz));
+                            cat = info.category();
+                            if (cat == BlockCategory.IGNORED_NON_SOLID) {
+                                int colGroundTop = solidGroundTopY[colIdx];
+                                if (colGroundTop != Integer.MIN_VALUE
+                                        && shouldSealCaveAir(src, lx, ly, lz, worldY, colGroundTop)) {
+                                    int sealBlk = (worldY < 0) ? deepslateSealId : stoneSealId;
+                                    sectionVoxels[yzOff | lx] = VoxelSection.pack(
+                                            sealBlk, 0, 4, 0, false, false, false);
+                                    anyNonAir = true;
+                                }
+                                continue;
                             }
-                            continue;
+                            blockKey = info.blockKey();
+                            selfEmission = info.lightEmission();
+                            isSurfaceHint = info.surfaceHint();
+                            isCanopyHint = info.canopyHint();
+                        } else {
+                            cat = src.classify(lx, ly, lz);
+                            if (cat == BlockCategory.IGNORED_NON_SOLID) {
+                                int colGroundTop = solidGroundTopY[colIdx];
+                                if (colGroundTop != Integer.MIN_VALUE
+                                        && shouldSealCaveAir(src, lx, ly, lz, worldY, colGroundTop)) {
+                                    int sealBlk = (worldY < 0) ? deepslateSealId : stoneSealId;
+                                    sectionVoxels[yzOff | lx] = VoxelSection.pack(
+                                            sealBlk, 0, 4, 0, false, false, false);
+                                    anyNonAir = true;
+                                }
+                                continue;
+                            }
+                            blockKey = src.blockKey(lx, ly, lz);
+                            selfEmission = -1;
+                            isSurfaceHint = false;
+                            isCanopyHint = false;
                         }
 
-                        String blockKey = src.blockKey(lx, ly, lz);
                         int blkId = localBlockIds.getInt(blockKey);
                         if (blkId < 0) {
                             blkId = blockPalette.getOrRegister(blockKey);
                             localBlockIds.put(blockKey, blkId);
                             if (blkId > 0 && blkId <= VoxelSection.BLOCK_ID_MASK) {
-                                surfaceHints[blkId] = isSurfaceOrFoliageBlock(blockKey);
-                                canopyHints[blkId] = isCanopyBlock(blockKey);
+                                surfaceHints[blkId] = directStates != null ? isSurfaceHint : isSurfaceOrFoliageBlock(blockKey);
+                                canopyHints[blkId] = directStates != null ? isCanopyHint : isCanopyBlock(blockKey);
                             }
                         }
                         if (blkId <= 0 || blkId > VoxelSection.BLOCK_ID_MASK) {
                             continue;
                         }
 
-                        String biomeKey = src.biomeKeyQuart(qx, ly >> 2, qz);
-                        int bioId = localBiomeIds.getInt(biomeKey);
-                        if (bioId < 0) {
-                            bioId = biomePalette.getOrRegister(biomeKey);
-                            localBiomeIds.put(biomeKey, bioId);
-                        }
+                        int bioId = quartBiomeIds[qyzBase | (lx >> 2)];
                         boolean isWater = (cat == BlockCategory.OPAQUE_WATER);
-                        boolean skyExposed = colSkyOpen;
+                        boolean skyExposed = skyOpen[colIdx];
                         if (!isWater) {
-                            colSkyOpen = false;
-                            if (colGroundTop == Integer.MIN_VALUE && !canopyHints[blkId]) {
-                                colGroundTop = worldY;
+                            skyOpen[colIdx] = false;
+                            if (solidGroundTopY[colIdx] == Integer.MIN_VALUE && !canopyHints[blkId]) {
+                                solidGroundTopY[colIdx] = worldY;
                             }
                         }
 
@@ -479,14 +684,14 @@ public final class LiveChunkSnapshotExtractor {
                         } else {
                             skyLight = 4;
                         }
-                        int blockLight = src.topBlockLight(lx, ly, lz);
+                        int blockLight = (directCopy != null)
+                                ? directCopy.topBlockLightWithEmission(lx, ly, lz, selfEmission)
+                                : src.topBlockLight(lx, ly, lz);
 
-                        sectionVoxels[VoxelSection.index(lx, ly, lz)] = VoxelSection.pack(
+                        sectionVoxels[yzOff | lx] = VoxelSection.pack(
                                 blkId, bioId, skyLight, blockLight, isWater, skyExposed, surfaceHints[blkId]);
                         anyNonAir = true;
                     }
-                    skyOpen[colIdx] = colSkyOpen;
-                    solidGroundTopY[colIdx] = colGroundTop;
                 }
             }
 
@@ -627,13 +832,18 @@ public final class LiveChunkSnapshotExtractor {
 
         @Override
         public int airSkyLight(int lx, int ly, int lz) {
-            return skyLayer != null ? skyLayer.get(lx, ly, lz) : -1;
+            if (skyLayer == null) {
+                return -1;
+            }
+            return skyLayer == ZERO_LAYER ? 0 : skyLayer.get(lx, ly, lz);
         }
 
         @Override
         public int topSkyLight(int lx, int ly, int lz) {
             int maxSky = -1;
-            if (skyLayer != null) {
+            if (skyLayer == ZERO_LAYER) {
+                maxSky = 0;
+            } else if (skyLayer != null) {
                 if (ly < 15) {
                     maxSky = Math.max(maxSky, skyLayer.get(lx, ly + 1, lz));
                 }
@@ -654,18 +864,17 @@ public final class LiveChunkSnapshotExtractor {
                 }
             }
             if (ly == 15 && skyLayerAbove != null) {
-                maxSky = Math.max(maxSky, skyLayerAbove.get(lx, 0, lz));
+                maxSky = Math.max(maxSky, skyLayerAbove == ZERO_LAYER ? 0 : skyLayerAbove.get(lx, 0, lz));
             }
             if (ly == 0 && skyLayerBelow != null) {
-                maxSky = Math.max(maxSky, skyLayerBelow.get(lx, 15, lz));
+                maxSky = Math.max(maxSky, skyLayerBelow == ZERO_LAYER ? 0 : skyLayerBelow.get(lx, 15, lz));
             }
             return maxSky;
         }
 
-        @Override
-        public int topBlockLight(int lx, int ly, int lz) {
-            int maxBlock = states.get(lx, ly, lz).getLightEmission(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
-            if (blockLayer != null) {
+        int topBlockLightWithEmission(int lx, int ly, int lz, int selfEmission) {
+            int maxBlock = selfEmission;
+            if (blockLayer != null && blockLayer != ZERO_LAYER) {
                 if (ly < 15) {
                     maxBlock = Math.max(maxBlock, blockLayer.get(lx, ly + 1, lz));
                 }
@@ -685,13 +894,34 @@ public final class LiveChunkSnapshotExtractor {
                     maxBlock = Math.max(maxBlock, blockLayer.get(lx, ly, lz + 1));
                 }
             }
-            if (ly == 15 && blockLayerAbove != null) {
+            if (ly == 15 && blockLayerAbove != null && blockLayerAbove != ZERO_LAYER) {
                 maxBlock = Math.max(maxBlock, blockLayerAbove.get(lx, 0, lz));
             }
-            if (ly == 0 && blockLayerBelow != null) {
+            if (ly == 0 && blockLayerBelow != null && blockLayerBelow != ZERO_LAYER) {
                 maxBlock = Math.max(maxBlock, blockLayerBelow.get(lx, 15, lz));
             }
             return maxBlock;
+        }
+
+        @Override
+        public int topBlockLight(int lx, int ly, int lz) {
+            return topBlockLightWithEmission(lx, ly, lz, lookupBlockInfo(states.get(lx, ly, lz)).lightEmission());
+        }
+    }
+
+    private static final class ExtractScratch {
+        final boolean[] surfaceHints = new boolean[4096];
+        final boolean[] canopyHints = new boolean[4096];
+        final Object2IntOpenHashMap<String> localBlockIds = new Object2IntOpenHashMap<>(64);
+        final Object2IntOpenHashMap<String> localBiomeIds = new Object2IntOpenHashMap<>(16);
+        final int[] sectionVoxels = new int[VoxelSection.VOLUME];
+        final int[] quartBiomeIds = new int[64];
+        final boolean[] skyOpen = new boolean[256];
+        final int[] solidGroundTopY = new int[256];
+
+        ExtractScratch() {
+            localBlockIds.defaultReturnValue(-1);
+            localBiomeIds.defaultReturnValue(-1);
         }
     }
 }

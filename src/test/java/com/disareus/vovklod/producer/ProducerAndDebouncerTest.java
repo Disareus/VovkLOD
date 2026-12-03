@@ -341,6 +341,243 @@ class ProducerAndDebouncerTest {
         assertTrue(logBlocks > 0, "Dark forest Turbo chunk must synthesize tree trunks");
     }
 
+    @Test
+    void startupPrewarmerRespectsStrictTimeBudgetAndSelectsFastSteps() {
+        var near = StartupLodPrewarmer.selectStartupSteps(16);
+        assertEquals(4, near.anchorStep());
+        assertEquals(1, near.fillStep());
+
+        var midNear = StartupLodPrewarmer.selectStartupSteps(32);
+        assertEquals(8, midNear.anchorStep());
+        assertEquals(2, midNear.fillStep());
+
+        var mid = StartupLodPrewarmer.selectStartupSteps(48);
+        assertEquals(16, mid.anchorStep());
+        assertEquals(4, mid.fillStep());
+
+        var outer = StartupLodPrewarmer.selectStartupSteps(80);
+        assertEquals(32, outer.anchorStep());
+        assertEquals(8, outer.fillStep());
+
+        var frozenCliff = NoiseColumnLodGenerator.classifySurface("minecraft:frozen_peaks", 130, 63, false, 2.0f);
+        assertEquals("minecraft:packed_ice", frozenCliff.topBlock(), "Steep frozen cliffs must expose packed_ice instead of stone");
+
+        // Under generous budget, work-stealing loop processes every tile exactly once
+        long[] spiral = TurboLodPreloader.buildFlightSafeTileSpiral(2, 6);
+        java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger visited = new java.util.concurrent.atomic.AtomicInteger(0);
+        int processed = StartupLodPrewarmer.runWorkerLoop(
+                spiral, cursor, stop, System.nanoTime() + 5_000_000_000L, idx -> visited.incrementAndGet());
+        assertEquals(spiral.length, processed);
+        assertEquals(spiral.length, visited.get());
+
+        // With an already-expired deadline, loop exits immediately with 0 tiles processed (never blocks!)
+        cursor.set(0);
+        visited.set(0);
+        int expired = StartupLodPrewarmer.runWorkerLoop(
+                spiral, cursor, stop, System.nanoTime() - 1L, idx -> visited.incrementAndGet());
+        assertEquals(0, expired);
+        assertEquals(0, visited.get());
+
+        // With stop flag set mid-flight, loop halts immediately
+        cursor.set(0);
+        int stopped = StartupLodPrewarmer.runWorkerLoop(
+                spiral, cursor, stop, System.nanoTime() + 5_000_000_000L, idx -> {
+                    if (idx >= 4) {
+                        stop.set(true);
+                    }
+                });
+        assertEquals(5, stopped);
+    }
+
+    @Test
+    void fastDensityCompilerMemoizes2DAndFlatNodesAcrossVerticalColumnProbes() {
+        java.util.concurrent.atomic.AtomicInteger evalCount2D = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger evalCountFlat = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger evalCountOnce = new java.util.concurrent.atomic.AtomicInteger();
+
+        net.minecraft.world.level.levelgen.DensityFunction expensive2D =
+                new net.minecraft.world.level.levelgen.DensityFunction.SimpleFunction() {
+                    @Override
+                    public double compute(FunctionContext ctx) {
+                        evalCount2D.incrementAndGet();
+                        return ctx.blockX() * 0.1 + ctx.blockZ() * 0.2;
+                    }
+
+                    @Override
+                    public double minValue() {
+                        return -1000.0;
+                    }
+
+                    @Override
+                    public double maxValue() {
+                        return 1000.0;
+                    }
+
+                    @Override
+                    public net.minecraft.util.KeyDispatchDataCodec<? extends net.minecraft.world.level.levelgen.DensityFunction> codec() {
+                        return null;
+                    }
+                };
+
+        net.minecraft.world.level.levelgen.DensityFunction expensiveFlat =
+                new net.minecraft.world.level.levelgen.DensityFunction.SimpleFunction() {
+                    @Override
+                    public double compute(FunctionContext ctx) {
+                        evalCountFlat.incrementAndGet();
+                        return (ctx.blockX() >> 2) + (ctx.blockZ() >> 2);
+                    }
+
+                    @Override
+                    public double minValue() {
+                        return -1000.0;
+                    }
+
+                    @Override
+                    public double maxValue() {
+                        return 1000.0;
+                    }
+
+                    @Override
+                    public net.minecraft.util.KeyDispatchDataCodec<? extends net.minecraft.world.level.levelgen.DensityFunction> codec() {
+                        return null;
+                    }
+                };
+
+        net.minecraft.world.level.levelgen.DensityFunction expensive3D =
+                new net.minecraft.world.level.levelgen.DensityFunction.SimpleFunction() {
+                    @Override
+                    public double compute(FunctionContext ctx) {
+                        evalCountOnce.incrementAndGet();
+                        return ctx.blockY() * 0.5;
+                    }
+
+                    @Override
+                    public double minValue() {
+                        return -1000.0;
+                    }
+
+                    @Override
+                    public double maxValue() {
+                        return 1000.0;
+                    }
+
+                    @Override
+                    public net.minecraft.util.KeyDispatchDataCodec<? extends net.minecraft.world.level.levelgen.DensityFunction> codec() {
+                        return null;
+                    }
+                };
+
+        net.minecraft.world.level.levelgen.DensityFunction rawGraph =
+                net.minecraft.world.level.levelgen.DensityFunctions.add(
+                        net.minecraft.world.level.levelgen.DensityFunctions.add(
+                                net.minecraft.world.level.levelgen.DensityFunctions.cache2d(expensive2D),
+                                net.minecraft.world.level.levelgen.DensityFunctions.flatCache(expensiveFlat)),
+                        net.minecraft.world.level.levelgen.DensityFunctions.add(
+                                net.minecraft.world.level.levelgen.DensityFunctions.cacheOnce(expensive3D),
+                                net.minecraft.world.level.levelgen.DensityFunctions.cacheOnce(expensive3D)));
+
+        net.minecraft.world.level.levelgen.DensityFunction compiled = FastDensityCompiler.compileFunction(rawGraph);
+        // Probe 16 different Y values at the SAME (x=32, z=48)
+        for (int y = 0; y < 16; y++) {
+            double v = compiled.compute(new net.minecraft.world.level.levelgen.DensityFunction.SinglePointContext(32, y * 8, 48));
+            double expected = (32 * 0.1 + 48 * 0.2) + ((32 >> 2) + (48 >> 2)) + (y * 8 * 0.5) * 2.0;
+            assertEquals(expected, v, 1e-6);
+        }
+        assertEquals(1, evalCount2D.get(), "Cache2D node must evaluate ONCE across all 16 vertical probes!");
+        assertEquals(1, evalCountFlat.get(), "FlatCache node must evaluate ONCE across all 16 vertical probes!");
+        assertEquals(16, evalCountOnce.get(), "Shared CacheOnce diamond must evaluate ONCE per (x,y,z) instead of twice!");
+    }
+
+    @Test
+    void directCoarseVolumeSynthesisBuildsExactSeaLevel63OceanAndPrebuiltMeshes() {
+        int gridSide = 5; // anchorStep = 16
+        NoiseColumnLodGenerator.AnchorSample[] anchors = new NoiseColumnLodGenerator.AnchorSample[gridSide * gridSide];
+        for (int az = 0; az < gridSide; az++) {
+            for (int ax = 0; ax < gridSide; ax++) {
+                // Half ocean (groundY=42), half mountain (groundY=96)
+                if (ax < 2) {
+                    anchors[az * gridSide + ax] = new NoiseColumnLodGenerator.AnchorSample(42, Integer.MIN_VALUE, 42, "minecraft:ocean");
+                } else {
+                    anchors[az * gridSide + ax] = new NoiseColumnLodGenerator.AnchorSample(96, Integer.MIN_VALUE, 96, "minecraft:forest");
+                }
+            }
+        }
+
+        com.disareus.vovklod.core.model.CanonicalPalette blocks = new com.disareus.vovklod.core.model.CanonicalPalette("minecraft:air");
+        com.disareus.vovklod.core.model.CanonicalPalette biomes = new com.disareus.vovklod.core.model.CanonicalPalette("minecraft:plains");
+        var coarse = NoiseColumnLodGenerator.synthesizeCoarseVolumeFromAnchors(
+                0, 0, -64, 320, 63, 8, 16, anchors, blocks, biomes);
+        assertNotNull(coarse);
+        assertEquals(8, coarse.volume().stride());
+        assertEquals(8, coarse.volume().sizeX());
+        assertEquals(8, coarse.volume().sizeZ());
+
+        java.nio.ByteBuffer vBuf = java.nio.ByteBuffer.allocateDirect(128 * 1024).order(java.nio.ByteOrder.nativeOrder());
+        com.disareus.vovklod.core.mesh.ColorResolver resolver = (blk, bio, flags, top) -> 0x558844;
+        var res = com.disareus.vovklod.core.mesh.VoxelGreedyMesher.buildTileMeshFromGrid(
+                coarse.volume(), coarse.waterTopDrops(), blocks, biomes, resolver, -64, null, true, vBuf, null);
+        assertFalse(res.overflowed());
+        assertTrue(res.opaqueIndexCount() > 0, "Mountain half must emit opaque terrain quads");
+        assertTrue(res.indexCount() > res.opaqueIndexCount(), "Ocean half must emit water quads");
+
+        // Verify PrebuiltTileMesh ingestion and Frame-1 drain path
+        byte[] packed = new byte[vBuf.position()];
+        vBuf.flip();
+        vBuf.get(packed);
+        var prebuilt = new com.disareus.vovklod.render.LodTileMeshCoordinator.PrebuiltTileMesh(
+                3, -2, 8, packed, res.indexCount(), res.opaqueIndexCount(),
+                res.minWorldY(), res.maxWorldY(), res.opaqueDirQuads(), res.waterDirQuads());
+        try (var staging = new com.disareus.vovklod.render.memory.DirectStagingPool(2, 64 * 1024, 4 * 1024);
+             var coord = new com.disareus.vovklod.render.LodTileMeshCoordinator(
+                     (cx, cz) -> java.util.concurrent.CompletableFuture.completedFuture(java.util.Optional.empty()),
+                     staging, resolver, java.util.concurrent.Executors.newSingleThreadExecutor())) {
+            coord.ingestPrebuiltMeshes(java.util.List.of(prebuilt));
+            assertEquals(com.disareus.vovklod.render.LodTileMeshCoordinator.TileState.READY, coord.getTileState(3, -2));
+            assertEquals(1, coord.pendingUploadCount());
+
+            java.util.concurrent.atomic.AtomicInteger drainedBytes = new java.util.concurrent.atomic.AtomicInteger();
+            int uploaded = coord.drainPrebuiltUploads(64, (tx, tz, st, vb, ib, ic, oic, minY, maxY, od, wd) -> {
+                assertEquals(3, tx);
+                assertEquals(-2, tz);
+                assertEquals(8, st);
+                drainedBytes.set(vb.remaining());
+                return true;
+            });
+            assertEquals(1, uploaded);
+            assertEquals(packed.length, drainedBytes.get());
+            assertEquals(0, coord.pendingUploadCount());
+        }
+    }
+
+    @Test
+    void turboServerHealthGovernorDetectsSingleTickSpikesAndPendingTaskBacklog() {
+        long[] healthyTicks = new long[100];
+        java.util.Arrays.fill(healthyTicks, 12_000_000L); // 12 ms ticks
+        var healthy = TurboLodPreloader.evaluateServerHealth(12.0f, healthyTicks, 50, 0, 40);
+        assertFalse(healthy.overloaded(), "12ms server with 0 pending tasks must not be overloaded");
+        assertFalse(healthy.moderateLoad(), "12ms server with 0 pending tasks must not be moderate load");
+
+        // Single 65ms spike in the last 10 ticks must immediately flag overloaded even when smoothed MSPT is still 15ms!
+        long[] spikedTicks = healthyTicks.clone();
+        spikedTicks[48] = 65_000_000L;
+        var spiked = TurboLodPreloader.evaluateServerHealth(15.0f, spikedTicks, 50, 0, 40);
+        assertTrue(spiked.overloaded(), "Single 65ms recent tick spike must trigger immediate overload protection");
+        assertTrue(spiked.recentPeakMs() >= 64.9f);
+
+        // Scheduled-task backlog (>4 queued server.execute tasks) must immediately flag overloaded even at low MSPT!
+        var taskBacklog = TurboLodPreloader.evaluateServerHealth(14.0f, healthyTicks, 50, 6, 40);
+        assertTrue(taskBacklog.overloaded(), "Queued server scheduled-task backlog must trigger immediate backpressure");
+
+        // Moderate load: 1 pending task or ~28ms ticks should throttle without full pause
+        long[] warmTicks = new long[100];
+        java.util.Arrays.fill(warmTicks, 26_000_000L);
+        var moderate = TurboLodPreloader.evaluateServerHealth(25.0f, warmTicks, 50, 1, 40);
+        assertFalse(moderate.overloaded());
+        assertTrue(moderate.moderateLoad(), "26ms server with 1 pending task must enter moderate throttle tier");
+    }
+
     @FunctionalInterface
     interface BlockKeyFn {
         String get(int lx, int ly, int lz);

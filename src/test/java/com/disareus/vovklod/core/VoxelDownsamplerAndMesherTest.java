@@ -51,10 +51,12 @@ class VoxelDownsamplerAndMesherTest {
                 volume1x, unifiedBlocks, unifiedBiomes, resolver, -64, 1, vOut, iOut);
 
         assertFalse(res.overflowed());
-        assertEquals(12, VoxelGreedyMesher.VERTEX_STRIDE_BYTES);
+        assertEquals(16, VoxelGreedyMesher.QUAD_STRIDE_BYTES);
+        assertEquals(6, res.quadCount(), "16x16x16 uniform cube must greedy-merge to 6 quads");
         assertEquals(24, res.vertexCount(), "16x16x16 uniform cube must greedy-merge to 6 quads = 24 vertices");
         assertEquals(36, res.indexCount(), "6 quads = 36 indices");
         assertEquals(36, res.opaqueIndexCount());
+        assertEquals(6 * VoxelGreedyMesher.QUAD_STRIDE_BYTES, vOut.position(), "6 quads must occupy exactly 96 bytes (16B/quad)");
         assertArrayEquals(new int[]{1, 1, 1, 1, 1, 1}, res.opaqueDirQuads(),
                 "Each of the 6 directional buckets (+Y,+Z,+X,-Z,-X,-Y) must contain exactly 1 quad");
         assertArrayEquals(new int[]{0, 0, 0, 0, 0}, res.waterDirQuads());
@@ -156,16 +158,17 @@ class VoxelDownsamplerAndMesherTest {
         vOut.flip();
         boolean sawOccludedVertex = false;
         boolean sawWaterDepth4 = false;
-        for (int i = 0; i < res.vertexCount(); i++) {
-            vOut.position(i * VoxelGreedyMesher.VERTEX_STRIDE_BYTES);
-            vOut.getInt(); // packed posAttr
-            vOut.get(); // R
-            vOut.get(); // G
-            vOut.get(); // B
-            int aoAlpha = Byte.toUnsignedInt(vOut.get());
-            int flags = vOut.getInt();
+        boolean sawWaterSubBlockDrop = false;
+        int quadCount = res.quadCount();
+        for (int q = 0; q < quadCount; q++) {
+            vOut.position(q * VoxelGreedyMesher.QUAD_STRIDE_BYTES);
+            vOut.getInt(); // word0: pos/normal/flip
+            int word1 = vOut.getInt(); // word1: rgb24 | ao4
+            int flags = vOut.getInt(); // word2: tex/sec/extra5/lights/water/grass/foliage
+            int word3 = vOut.getInt(); // word3: spanU | spanV | waterDropSub
             boolean isWater = (flags & (1 << 29)) != 0;
-            if (!isWater && aoAlpha < 255) {
+            int ao4 = (word1 >>> 24) & 0xFF;
+            if (!isWater && ao4 != 0) {
                 sawOccludedVertex = true;
             }
             if (isWater) {
@@ -173,10 +176,15 @@ class VoxelDownsamplerAndMesherTest {
                 if (waterDepth == 4) {
                     sawWaterDepth4 = true;
                 }
+                int subDrop = (word3 >>> 15) & 0xF;
+                if (subDrop == VoxelGreedyMesher.WATER_SUBBLOCK_DROP_16THS) {
+                    sawWaterSubBlockDrop = true;
+                }
             }
         }
-        assertTrue(sawOccludedVertex, "3D Smooth AO must darken vertices adjacent to raised stone block");
+        assertTrue(sawOccludedVertex, "3D Smooth AO must pack non-zero occluder bits adjacent to raised stone block");
         assertTrue(sawWaterDepth4, "Top water face must encode 4-block water depth");
+        assertTrue(sawWaterSubBlockDrop, "Water top face must encode exact 2/16 (14/16 height) sub-block surface drop");
     }
 
     @Test
@@ -584,36 +592,40 @@ class VoxelDownsamplerAndMesherTest {
         assertArrayEquals(new int[]{16, 0, 0, 0, 0}, perChunk.waterDirQuads());
         assertEquals(192, perChunk.vertexCount());
 
-        // Cross-chunk mode: 1 +Y stone, 1 -Y stone, 1 +Y water = 12 vertices total (16x triangle reduction!)
+        // Cross-chunk mode: 1 +Y stone, 1 -Y stone, 1 +Y water = 3 quads (48 bytes total, 16x triangle reduction!)
         assertArrayEquals(new int[]{1, 0, 0, 0, 0, 1}, crossMerged.opaqueDirQuads());
         assertArrayEquals(new int[]{1, 0, 0, 0, 0}, crossMerged.waterDirQuads());
+        assertEquals(3, crossMerged.quadCount());
         assertEquals(12, crossMerged.vertexCount());
         assertEquals(18, crossMerged.indexCount());
         assertEquals(12, crossMerged.opaqueIndexCount());
         assertEquals(32, crossMerged.minWorldY());
         assertEquals(63, crossMerged.maxWorldY());
+        assertEquals(44, crossMerged.solidHorizonY(), "Airtight stone seafloor (y=32..47 at stride=4) must expose solidHorizonY=44");
 
-        // Verify 12-byte vertex bit-packing of the merged 64x64 water top quad (vertices 8..11) at exact Y=63
+        // Verify 16-byte uvec4 quad bit-packing of the merged 64x64 water top quad (quad index 2) at exact Y=63
         vMerged.flip();
-        int maxX = 0;
-        int maxZ = 0;
-        for (int vi = 8; vi < 12; vi++) {
-            vMerged.position(vi * VoxelGreedyMesher.VERTEX_STRIDE_BYTES);
-            int posAttr = vMerged.getInt();
-            vMerged.getInt(); // rgba
-            int flags = vMerged.getInt();
-            int px = posAttr & 0x7F;
-            int pz = (posAttr >>> 7) & 0x7F;
-            int wy = ((posAttr >>> 14) & 0x3FF) + (-64);
-            int norm = (posAttr >>> 28) & 0x7;
-            assertEquals(63, wy, "Merged ocean surface vertex must decode to exact Y=63");
-            assertEquals(VoxelGreedyMesher.NORMAL_POS_Y, norm);
-            assertNotEquals(0, flags & (1 << 29), "Water vertex must set bit 29 isWater");
-            if (px > maxX) maxX = px;
-            if (pz > maxZ) maxZ = pz;
-        }
-        assertEquals(64, maxX, "Cross-chunk merged water quad must span full 64-block tile X width");
-        assertEquals(64, maxZ, "Cross-chunk merged water quad must span full 64-block tile Z width");
+        assertEquals(3 * VoxelGreedyMesher.QUAD_STRIDE_BYTES, vMerged.remaining());
+        vMerged.position(2 * VoxelGreedyMesher.QUAD_STRIDE_BYTES);
+        int w0 = vMerged.getInt();
+        vMerged.getInt(); // word1: rgb24 | ao4
+        int w2 = vMerged.getInt();
+        int w3 = vMerged.getInt();
+        int px = w0 & 0x7F;
+        int pz = (w0 >>> 7) & 0x7F;
+        int wy = ((w0 >>> 14) & 0x3FF) + (-64);
+        int norm = (w0 >>> 28) & 0x7;
+        int spanU = (w3 & 0x7F) + 1;
+        int spanV = ((w3 >>> 7) & 0xFF) + 1;
+        int waterDrop = (w3 >>> 15) & 0xF;
+        assertEquals(0, px);
+        assertEquals(0, pz);
+        assertEquals(63, wy, "Merged ocean surface quad must decode to exact Y=63");
+        assertEquals(VoxelGreedyMesher.NORMAL_POS_Y, norm);
+        assertNotEquals(0, w2 & (1 << 29), "Water quad must set bit 29 isWater");
+        assertEquals(64, spanU, "Cross-chunk merged water quad must span full 64-block tile X width");
+        assertEquals(64, spanV, "Cross-chunk merged water quad must span full 64-block tile Z width");
+        assertEquals(VoxelGreedyMesher.WATER_SUBBLOCK_DROP_16THS, waterDrop);
     }
 
     @Test
@@ -640,5 +652,95 @@ class VoxelDownsamplerAndMesherTest {
                 NoiseColumnLodGenerator.classifySurface("minecraft:desert", 90, 63, false, 2.0f).topBlock());
         assertEquals("minecraft:snow_block",
                 NoiseColumnLodGenerator.classifySurface("minecraft:windswept_hills", 145, 63, false, 0.4f).topBlock());
+    }
+
+    @Test
+    void waterUnderOpaqueOverhangStillMeshesAndDropsSubBlockCleanly() {
+        CanonicalPalette blocks = CanonicalPalette.forBlocks("minecraft:air");
+        CanonicalPalette biomes = CanonicalPalette.forBiomes("minecraft:plains");
+        int stone = blocks.getOrRegister("minecraft:stone");
+        int water = blocks.getOrRegister("minecraft:water");
+        int plains = biomes.getOrRegister("minecraft:plains");
+
+        // Build a 16x16x16 section: stone roof at y=10..15 covering the ENTIRE chunk, air at y=5..9,
+        // and a cave water pool at y=2..4 (isSkyExposed = false because of the stone roof!)
+        int[] arr = new int[VoxelSection.VOLUME];
+        int stoneVox = VoxelSection.pack(stone, plains, 15, 0, false, true);
+        int caveWaterVox = VoxelSection.pack(water, plains, 0, 0, true, false);
+        for (int lz = 0; lz < 16; lz++) {
+            for (int lx = 0; lx < 16; lx++) {
+                for (int ly = 10; ly <= 15; ly++) {
+                    arr[VoxelSection.index(lx, ly, lz)] = stoneVox;
+                }
+                for (int ly = 2; ly <= 4; ly++) {
+                    arr[VoxelSection.index(lx, ly, lz)] = caveWaterVox;
+                }
+            }
+        }
+        VoxelSection[] secs = new VoxelSection[]{VoxelSection.of(arr)};
+        VoxelChunkSnapshot[] tile = new VoxelChunkSnapshot[16];
+        tile[0] = new VoxelChunkSnapshot(0, 0, 0, 1, blocks, biomes, secs);
+
+        CanonicalPalette uBlocks = CanonicalPalette.forBlocks("minecraft:air");
+        CanonicalPalette uBiomes = CanonicalPalette.forBiomes("minecraft:plains");
+        VoxelMipDownsampler.VoxelVolume vol = VoxelGreedyMesher.buildTileVolume(tile, uBlocks, uBiomes);
+        assertNotNull(vol);
+
+        ByteBuffer vOut = ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.nativeOrder());
+        ColorResolver resolver = (blk, bio, flags, top) -> 0x3F76E4;
+        VoxelGreedyMesher.MeshResult res = VoxelGreedyMesher.buildTileMesh(
+                vol, uBlocks, uBiomes, resolver, -64, 1, null, vOut, null);
+
+        assertFalse(res.overflowed());
+        assertTrue(res.waterDirQuads()[0] > 0, "Cave water under full opaque overhang MUST still emit +Y water quads");
+        assertTrue(res.waterDirQuads()[1] > 0, "Cave water under opaque overhang MUST emit exposed vertical water sides");
+
+        // Verify the +Z water side quad drops by WATER_SUBBLOCK_DROP_16THS because air sits directly above y=4
+        int opaqueQuads = res.opaqueIndexCount() / 6;
+        int firstWaterSideQuad = opaqueQuads + res.waterDirQuads()[0];
+        vOut.flip();
+        vOut.position(firstWaterSideQuad * VoxelGreedyMesher.QUAD_STRIDE_BYTES);
+        vOut.getInt();
+        vOut.getInt();
+        vOut.getInt();
+        int word3 = vOut.getInt();
+        int subDrop = (word3 >>> 15) & 0xF;
+        assertEquals(VoxelGreedyMesher.WATER_SUBBLOCK_DROP_16THS, subDrop,
+                "Open-surface cave water side wall must drop 2/16 to match +Y water surface");
+    }
+
+    @Test
+    void opaqueFacesMergeAcrossSkyExposedBoundary() {
+        CanonicalPalette blocks = CanonicalPalette.forBlocks("minecraft:air");
+        CanonicalPalette biomes = CanonicalPalette.forBiomes("minecraft:plains");
+        int stone = blocks.getOrRegister("minecraft:stone");
+        int plains = biomes.getOrRegister("minecraft:plains");
+
+        // Half the floor has isSkyExposed=true, half has isSkyExposed=false (same light & block): must merge to 1 top quad!
+        int[] arr = new int[VoxelSection.VOLUME];
+        int skyStone = VoxelSection.pack(stone, plains, 15, 0, false, true);
+        int shadedStone = VoxelSection.pack(stone, plains, 15, 0, false, false);
+        for (int lz = 0; lz < 16; lz++) {
+            for (int lx = 0; lx < 16; lx++) {
+                arr[VoxelSection.index(lx, 0, lz)] = (lx < 8) ? skyStone : shadedStone;
+            }
+        }
+        VoxelSection[] secs = new VoxelSection[]{VoxelSection.of(arr)};
+        VoxelChunkSnapshot[] tile = new VoxelChunkSnapshot[16];
+        tile[0] = new VoxelChunkSnapshot(0, 0, 0, 1, blocks, biomes, secs);
+
+        CanonicalPalette uBlocks = CanonicalPalette.forBlocks("minecraft:air");
+        CanonicalPalette uBiomes = CanonicalPalette.forBiomes("minecraft:plains");
+        VoxelMipDownsampler.VoxelVolume vol = VoxelGreedyMesher.buildTileVolume(tile, uBlocks, uBiomes);
+        assertNotNull(vol);
+
+        ByteBuffer vOut = ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.nativeOrder());
+        ColorResolver resolver = (blk, bio, flags, top) -> 0x808080;
+        VoxelGreedyMesher.MeshResult res = VoxelGreedyMesher.buildTileMesh(
+                vol, uBlocks, uBiomes, resolver, -64, 1, null, vOut, null);
+
+        assertFalse(res.overflowed());
+        assertEquals(1, res.opaqueDirQuads()[VoxelGreedyMesher.BUCKET_POS_Y],
+                "Identical adjacent opaque faces must greedy-merge across FLAG_SKY_EXPOSED boundary");
     }
 }

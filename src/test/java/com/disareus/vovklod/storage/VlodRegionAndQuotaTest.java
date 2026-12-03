@@ -18,6 +18,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -148,6 +152,83 @@ class VlodRegionAndQuotaTest {
             }
         }
         assertTrue(violations.isEmpty(), "Forbidden non-pure-Java imports found: " + violations);
+    }
+
+    @Test
+    void incrementalPatchRegionPreservesUnchangedChunksAndAppendsNewPalettes(@TempDir Path tempDir) throws Exception {
+        Path regionPath = tempDir.resolve(VlodRegionFile.regionFileName(0, 0));
+        VoxelChunkSnapshot c1 = createSampleSnapshot(0, 0, "minecraft:stone", "minecraft:plains");
+        VoxelChunkSnapshot c2 = createSampleSnapshot(5, 7, "minecraft:sand", "minecraft:desert");
+        int s1 = VlodRegionFile.chunkSlotIndex(c1.chunkX(), c1.chunkZ());
+        int s2 = VlodRegionFile.chunkSlotIndex(c2.chunkX(), c2.chunkZ());
+
+        VlodRegionFile.writeRegion(regionPath, Map.of(s1, c1), null);
+        VlodRegionFile.patchRegion(regionPath, Map.of(s2, c2), null);
+
+        VoxelChunkSnapshot r1 = VlodRegionFile.readSingleChunk(regionPath, c1.chunkX(), c1.chunkZ(), null).orElseThrow();
+        VoxelChunkSnapshot r2 = VlodRegionFile.readSingleChunk(regionPath, c2.chunkX(), c2.chunkZ(), null).orElseThrow();
+
+        assertEquals("minecraft:stone", r1.blockPalette().getKey(VoxelSection.blockId(r1.voxelAtWorldY(0, 0, 0))));
+        assertEquals("minecraft:plains", r1.biomePalette().getKey(VoxelSection.biomeId(r1.voxelAtWorldY(0, 0, 0))));
+        assertEquals("minecraft:sand", r2.blockPalette().getKey(VoxelSection.blockId(r2.voxelAtWorldY(0, 0, 0))));
+        assertEquals("minecraft:desert", r2.biomePalette().getKey(VoxelSection.biomeId(r2.voxelAtWorldY(0, 0, 0))));
+    }
+
+    @Test
+    void concurrentReadsWritesAndPrunesDoNotDeadlock(@TempDir Path tempDir) throws Exception {
+        LodRegionStore store = new LodRegionStore(tempDir, 256, null, msg -> {}, null);
+        store.updateActiveRadius(0, 0, 16);
+        ExecutorService exec = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+            for (int t = 0; t < 4; t++) {
+                final int worker = t;
+                futures.add(exec.submit(() -> {
+                    for (int i = 0; i < 40; i++) {
+                        int cx = (worker * 4 + (i % 4)) * 8;
+                        int cz = (i % 5) * 8;
+                        if ((i & 1) == 0) {
+                            store.putDirtyChunk(createSampleSnapshot(cx, cz, "minecraft:stone", "minecraft:plains"));
+                        }
+                        store.hasChunk(cx, cz);
+                        store.loadChunk(cx, cz).join();
+                        if (i % 10 == 0) {
+                            store.flushDirty(8);
+                        }
+                        if (i % 15 == 0) {
+                            store.pruneOutsideActiveRadius();
+                        }
+                    }
+                }));
+            }
+            for (Future<?> f : futures) {
+                f.get(15, TimeUnit.SECONDS);
+            }
+        } finally {
+            exec.shutdownNow();
+            store.closeAsync().get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void canonicalPaletteEnforcesBlockAndBiomeBitfieldLimits() {
+        AtomicInteger biomeOverflows = new AtomicInteger();
+        CanonicalPalette biomes = CanonicalPalette.forBiomes("minecraft:plains", msg -> biomeOverflows.incrementAndGet());
+        for (int i = 0; i < 300; i++) {
+            int id = biomes.getOrRegister("mod:biome_" + i);
+            assertTrue(id >= 0 && id < CanonicalPalette.MAX_BIOME_ENTRIES, "Biome ID must fit in 8 bits: " + id);
+        }
+        assertEquals(CanonicalPalette.MAX_BIOME_ENTRIES, biomes.size());
+        assertEquals(1, biomeOverflows.get());
+
+        AtomicInteger blockOverflows = new AtomicInteger();
+        CanonicalPalette blocks = CanonicalPalette.forBlocks("minecraft:air", msg -> blockOverflows.incrementAndGet());
+        for (int i = 0; i < 4150; i++) {
+            int id = blocks.getOrRegister("mod:block_" + i);
+            assertTrue(id >= 0 && id < CanonicalPalette.MAX_BLOCK_ENTRIES, "Block ID must fit in 12 bits: " + id);
+        }
+        assertEquals(CanonicalPalette.MAX_BLOCK_ENTRIES, blocks.size());
+        assertEquals(1, blockOverflows.get());
     }
 
     private static Path findProjectRoot() {

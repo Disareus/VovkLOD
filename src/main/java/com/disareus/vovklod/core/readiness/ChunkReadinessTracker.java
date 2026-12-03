@@ -1,5 +1,8 @@
 package com.disareus.vovklod.core.readiness;
 
+import it.unimi.dsi.fastutil.longs.Long2IntMap;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -20,6 +23,7 @@ public final class ChunkReadinessTracker {
 
     private final int minSectionY;
     private final int sectionsCount;
+    private final int fullSectionMask;
     private volatile int maskedRdChunks;
     private final int[] masks = new int[WINDOW_SIDE * WINDOW_SIDE];
     private final boolean[] dirtyFlags = new boolean[WINDOW_SIDE * WINDOW_SIDE];
@@ -50,6 +54,7 @@ public final class ChunkReadinessTracker {
         } else {
             this.sectionsCount = Math.max(1, levelSectionsCount);
         }
+        this.fullSectionMask = (this.sectionsCount >= 32) ? 0xFFFFFFFF : ((1 << this.sectionsCount) - 1);
         this.maskedRdChunks = Math.max(0, Math.min(vanillaRenderDistance, MAX_MASKED_RD_CHUNKS));
     }
 
@@ -69,11 +74,11 @@ public final class ChunkReadinessTracker {
         this.maskedRdChunks = Math.max(0, Math.min(vanillaRenderDistance, MAX_MASKED_RD_CHUNKS));
     }
 
-    public int originChunkX() {
+    public synchronized int originChunkX() {
         return originChunkX;
     }
 
-    public int originChunkZ() {
+    public synchronized int originChunkZ() {
         return originChunkZ;
     }
 
@@ -150,6 +155,52 @@ public final class ChunkReadinessTracker {
     }
 
     /**
+     * ORs a bitmask of valid section indices into chunk {@code (cx, cz)} under a single monitor acquisition.
+     */
+    public synchronized void orChunkMask(int cx, int cz, int addMask) {
+        int clipped = addMask & fullSectionMask;
+        if (!initialized || clipped == 0 || !isInWindow(cx, cz)) {
+            return;
+        }
+        int idx = toroidalIndex(cx, cz);
+        int prev = masks[idx];
+        int next = prev | clipped;
+        if (next != prev) {
+            masks[idx] = next;
+            markDirty(idx);
+        }
+    }
+
+    /**
+     * Batch-replays a map of committed per-chunk section masks under a single monitor acquisition.
+     */
+    public synchronized void replayMasks(Long2IntOpenHashMap committedMasks) {
+        if (!initialized || committedMasks == null || committedMasks.isEmpty()) {
+            return;
+        }
+        int validMask = this.fullSectionMask;
+        for (Long2IntMap.Entry entry : committedMasks.long2IntEntrySet()) {
+            int addMask = entry.getIntValue() & validMask;
+            if (addMask == 0) {
+                continue;
+            }
+            long key = entry.getLongKey();
+            int cx = (int) key;
+            int cz = (int) (key >>> 32);
+            if (!isInWindow(cx, cz)) {
+                continue;
+            }
+            int idx = toroidalIndex(cx, cz);
+            int prev = masks[idx];
+            int next = prev | addMask;
+            if (next != prev) {
+                masks[idx] = next;
+                markDirty(idx);
+            }
+        }
+    }
+
+    /**
      * Marks all vertical sections of chunk {@code (cx, cz)} masked so downsampled LOD vertices and translucent water
      * cannot poke through a chunk whose real Sodium sections have already been committed.
      */
@@ -176,6 +227,9 @@ public final class ChunkReadinessTracker {
     }
 
     public synchronized void reset() {
+        initialized = false;
+        originChunkX = Integer.MIN_VALUE;
+        originChunkZ = Integer.MIN_VALUE;
         clearAllInternal();
     }
 
@@ -203,20 +257,23 @@ public final class ChunkReadinessTracker {
         if (!initialized || rd < 3) {
             return false;
         }
+        int baseCx = tileX * 4;
+        int baseCz = tileZ * 4;
+        // Fast tile-level window bounds check (1 check instead of 16)
+        int wx0 = baseCx - originChunkX;
+        int wz0 = baseCz - originChunkZ;
+        if (wx0 < 0 || wx0 + 3 >= WINDOW_SIDE || wz0 < 0 || wz0 + 3 >= WINDOW_SIDE) {
+            return false;
+        }
         int centerX = originChunkX + 64;
         int centerZ = originChunkZ + 64;
         float maxR = rd - 0.5f;
         float maxR2 = maxR * maxR;
-        int baseCx = tileX * 4;
-        int baseCz = tileZ * 4;
+        int requiredMask = this.fullSectionMask;
         for (int dz = 0; dz < 4; dz++) {
             int cz = baseCz + dz;
             int rz = cz - centerZ;
             int rz2 = rz * rz;
-            int wz = cz - originChunkZ;
-            if (wz < 0 || wz >= WINDOW_SIDE) {
-                return false;
-            }
             int rowOff = (cz & WINDOW_MASK) << 7;
             for (int dx = 0; dx < 4; dx++) {
                 int cx = baseCx + dx;
@@ -224,11 +281,7 @@ public final class ChunkReadinessTracker {
                 if ((rx * rx) + rz2 > maxR2) {
                     return false;
                 }
-                int wx = cx - originChunkX;
-                if (wx < 0 || wx >= WINDOW_SIDE) {
-                    return false;
-                }
-                if (masks[rowOff | (cx & WINDOW_MASK)] != 0xFFFFFFFF) {
+                if ((masks[rowOff | (cx & WINDOW_MASK)] & requiredMask) != requiredMask) {
                     return false;
                 }
             }
@@ -276,15 +329,22 @@ public final class ChunkReadinessTracker {
     public synchronized int drainDirtyTexels(DirtyTexelConsumer consumer) {
         Objects.requireNonNull(consumer, "consumer");
         int count = dirtyCount;
-        for (int i = 0; i < count; i++) {
-            int idx = dirtyIndices[i];
-            dirtyFlags[idx] = false;
-            int tx = idx & WINDOW_MASK;
-            int tz = idx >>> 7;
-            consumer.accept(tx, tz, masks[idx]);
+        int i = 0;
+        try {
+            for (; i < count; i++) {
+                int idx = dirtyIndices[i];
+                dirtyFlags[idx] = false;
+                int tx = idx & WINDOW_MASK;
+                int tz = idx >>> 7;
+                consumer.accept(tx, tz, masks[idx]);
+            }
+            return count;
+        } finally {
+            for (; i < count; i++) {
+                dirtyFlags[dirtyIndices[i]] = false;
+            }
+            dirtyCount = 0;
         }
-        dirtyCount = 0;
-        return count;
     }
 
     private void clearAllInternal() {
@@ -330,7 +390,7 @@ public final class ChunkReadinessTracker {
     }
 
     private void markDirty(int idx) {
-        if (!dirtyFlags[idx]) {
+        if (!fullUploadRequired && !dirtyFlags[idx]) {
             dirtyFlags[idx] = true;
             dirtyIndices[dirtyCount++] = idx;
         }

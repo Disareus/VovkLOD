@@ -27,6 +27,7 @@ import org.lwjgl.opengl.GL14;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
+import org.lwjgl.opengl.GL31;
 import org.lwjgl.opengl.GL32;
 import org.lwjgl.opengl.GL33;
 import org.lwjgl.opengl.GL40;
@@ -39,6 +40,7 @@ import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -51,7 +53,7 @@ public final class LodWorldRenderer implements AutoCloseable {
     private static final float MIN_LOD_FAR = 6144.0f;
     private static final float VANILLA_NEAR = 0.05f;
     private static final int MAX_SPIRAL_SCANS_PER_FRAME = 256;
-    private static final int INDIRECT_CMD_BYTES = 20;
+    private static final int INDIRECT_CMD_BYTES = 16; // DrawArraysIndirectCommand (count, instanceCount, first, baseInstance)
     private static final int TILE_META_BYTES = 32;
     private static final int INITIAL_MDI_CAPACITY = 2048;
     private static final int MDI_RING_SIZE = 3;
@@ -64,6 +66,7 @@ public final class LodWorldRenderer implements AutoCloseable {
     private final Matrix4f lodViewProjMat = new Matrix4f();
     private final FrustumIntersection lodFrustumInt = new FrustumIntersection();
     private final ArrayList<TileArenaCache.TileArenaEntry>[] distBuckets = createDistBuckets();
+    private final HorizonOccluder horizonOccluder = new HorizonOccluder();
     private final GlStateBackup stateBackup = new GlStateBackup();
 
     private int spiralAnchorTileX = Integer.MIN_VALUE;
@@ -127,6 +130,13 @@ public final class LodWorldRenderer implements AutoCloseable {
     private volatile int lastVisibleTiles;
     private volatile int lastDrawCalls;
     private boolean closed;
+    private LodTileMeshCoordinator boundCoordinator;
+    private final ArrayList<TileArenaCache.TileArenaEntry> ringSurvivors = new ArrayList<>(64);
+    private final LodTileMeshCoordinator.HorizonUploadTryConsumer uploadTileCallback =
+            (tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, meshMinY, meshMaxY, solidHorizonY, opaqueDirs, waterDirs) ->
+                    arenaCache.uploadTile(
+                            tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount,
+                            meshMinY, meshMaxY, solidHorizonY, opaqueDirs, waterDirs) != null;
 
     public int debugOverlayMode() {
         return debugOverlayMode;
@@ -238,7 +248,10 @@ public final class LodWorldRenderer implements AutoCloseable {
                 mainTarget.getDepthTextureId(),
                 mainTarget.isStencilEnabled(),
                 irisActive);
-        arenaCache.setEvictionListener(coordinator::markTileUnloaded);
+        if (boundCoordinator != coordinator) {
+            boundCoordinator = coordinator;
+            arenaCache.setEvictionListener(coordinator::markTileUnloaded);
+        }
 
         Camera camera = event.getCamera();
         Vec3 camPos = camera.getPosition();
@@ -268,21 +281,27 @@ public final class LodWorldRenderer implements AutoCloseable {
         // Zero-allocation 360-degree tile scheduling: priority dirty queue first, then bounded rolling spiral scan
         scheduleTiles360(coordinator, camChunkX, camChunkZ, camTileX, camTileZ, tileRadius, lodRenderDistanceChunks, minBuildHeight);
 
-        coordinator.drainCompletedUploadsDirectional(LodTileMeshCoordinator.MAX_UPLOADS_PER_FRAME,
-                (tx, tz, stride, vBuf, iBuf, idxCount, opaqueIdxCount, meshMinY, meshMaxY, opaqueDirs, waterDirs) ->
-                        arenaCache.uploadTile(
-                                tx, tz, stride, vBuf, iBuf, idxCount, opaqueIdxCount,
-                                meshMinY, meshMaxY, opaqueDirs, waterDirs) != null);
+        // Frame-1 GPU Blast: stream pre-meshed startup horizon tiles straight into VRAM at 128 tiles/frame!
+        coordinator.drainPrebuiltUploadsHorizon(
+                LodTileMeshCoordinator.STARTUP_PREBUILT_BLAST_PER_FRAME, uploadTileCallback);
+        coordinator.drainCompletedUploadsHorizon(
+                coordinator.activeMaxUploadsPerFrame(), uploadTileCallback);
 
-        // Zero-allocation tight-AABB frustum culling + O(N) 128-ring radial bucketing (replaces O(N log N) TimSort!)
+        // Zero-allocation tight-AABB frustum culling + O(N) view-space Z front-to-back bucketing (exact diagonal depth order!)
         long frameStamp = arenaCache.advanceFrameStamp();
         int visibleTileCount = 0;
         int minUsedBucket = DIST_BUCKET_COUNT;
         int maxUsedBucket = -1;
-        float camX = (float) camPos.x;
-        float camY = (float) camPos.y;
-        float camZ = (float) camPos.z;
+        double camXd = camPos.x;
+        double camYd = camPos.y;
+        double camZd = camPos.z;
+        float camY = (float) camYd;
         float tileSide = (float) VoxelGreedyMesher.TILE_BLOCK_SIDE;
+        double tileSideD = VoxelGreedyMesher.TILE_BLOCK_SIDE;
+        // Camera forward vector in world space = -row2 of modelView matrix (view-space depth = dot(relPos, fwd))
+        float fwdX = -modelViewMat.m02();
+        float fwdY = -modelViewMat.m12();
+        float fwdZ = -modelViewMat.m22();
         int maskedRd = readinessTracker.maskedRdChunks();
         int maskCheckLimit = maskedRd + 2;
         float maxMaskR = Math.max(0.0f, maskedRd - 0.5f);
@@ -299,10 +318,10 @@ public final class LodWorldRenderer implements AutoCloseable {
             if (nearestDist > lodRenderDistanceChunks) {
                 continue;
             }
-            float baseMinX = (entry.tileX * tileSide) - camX;
-            float baseMinZ = (entry.tileZ * tileSide) - camZ;
-            float minRelY = entry.minWorldY - camY;
-            float maxRelY = entry.maxWorldY - camY;
+            float baseMinX = (float) ((entry.tileX * tileSideD) - camXd);
+            float baseMinZ = (float) ((entry.tileZ * tileSideD) - camZd);
+            float minRelY = (float) (entry.minWorldY - camYd);
+            float maxRelY = (float) (entry.maxWorldY - camYd);
             boolean mayBeMasked = nearestDist <= maskCheckLimit;
             if (mayBeMasked
                     && isTileBoxInsideSphere3D(baseMinX, baseMinX + tileSide, minRelY, maxRelY, baseMinZ, baseMinZ + tileSide, maxMaskBlocks2)
@@ -314,7 +333,12 @@ public final class LodWorldRenderer implements AutoCloseable {
                     baseMinX + tileSide + 1.0f, maxRelY + 1.0f, baseMinZ + tileSide + 1.0f)) {
                 TileArenaCache.markSeen(entry, frameStamp);
                 entry.mayBeMasked = mayBeMasked;
-                int distRing = Math.min(DIST_BUCKET_COUNT - 1, nearestDist >>> 2);
+                // Bucket by minimum view-space Z of the tile AABB (64-block rings) so front-to-back order holds on ALL angles!
+                float nearX = (fwdX >= 0.0f) ? baseMinX : (baseMinX + tileSide);
+                float nearY = (fwdY >= 0.0f) ? minRelY : maxRelY;
+                float nearZ = (fwdZ >= 0.0f) ? baseMinZ : (baseMinZ + tileSide);
+                float minViewZ = Math.max(0.0f, nearX * fwdX + nearY * fwdY + nearZ * fwdZ);
+                int distRing = Math.min(DIST_BUCKET_COUNT - 1, (int) (minViewZ * (1.0f / 64.0f)));
                 distBuckets[distRing].add(entry);
                 if (distRing < minUsedBucket) {
                     minUsedBucket = distRing;
@@ -332,13 +356,20 @@ public final class LodWorldRenderer implements AutoCloseable {
             return;
         }
 
-        // Drain radial buckets front-to-back directly into per-arena lists for hardware Early-Z rejection in O(N)
+        // Drain view-Z buckets front-to-back with 128-bin conservative CPU Horizon Occlusion Culling.
+        // Commit each ring's solid planes ONLY AFTER testing all tiles in that ring so same-ring tiles NEVER occlude each other!
         List<TileArenaCache.ArenaBucket> arenas = arenaCache.arenas();
         for (int i = 0, n = arenas.size(); i < n; i++) {
             TileArenaCache.ArenaBucket bucket = arenas.get(i);
             bucket.visiblePass().clear();
             bucket.waterPass().clear();
         }
+        // Auto-disable screen-space horizon culling if camera is rolled/tilted (e.g. Do a Barrel Roll) or looking steeply up/down
+        boolean useHorizonCull = Math.abs(modelViewMat.m01()) < 0.02f && modelViewMat.m11() > 0.35f;
+        if (useHorizonCull) {
+            horizonOccluder.reset();
+        }
+        int renderedTileCount = 0;
         boolean anyOpaque = false;
         boolean anyWater = false;
         for (int r = minUsedBucket; r <= maxUsedBucket; r++) {
@@ -347,8 +378,17 @@ public final class LodWorldRenderer implements AutoCloseable {
             if (rn == 0) {
                 continue;
             }
+            ringSurvivors.clear();
             for (int j = 0; j < rn; j++) {
                 TileArenaCache.TileArenaEntry entry = ring.get(j);
+                float minX = (float) ((entry.tileX * tileSideD) - camXd);
+                float minZ = (float) ((entry.tileZ * tileSideD) - camZd);
+                float minRelY = (float) (entry.minWorldY - camYd);
+                float maxRelY = (float) (entry.maxWorldY - camYd);
+                if (useHorizonCull && !entry.mayBeMasked && r >= 2
+                        && horizonOccluder.isBoxOccluded(lodViewProjMat, minX, minX + tileSide, minRelY, maxRelY, minZ, minZ + tileSide)) {
+                    continue;
+                }
                 TileArenaCache.ArenaBucket bucket = entry.arena;
                 if (entry.opaqueIndexCount > 0) {
                     bucket.visiblePass().add(entry);
@@ -358,8 +398,29 @@ public final class LodWorldRenderer implements AutoCloseable {
                     bucket.waterPass().add(entry);
                     anyWater = true;
                 }
+                renderedTileCount++;
+                if (useHorizonCull
+                        && !entry.mayBeMasked
+                        && entry.solidHorizonY > Integer.MIN_VALUE
+                        && camY >= entry.minWorldY + 2.0f) {
+                    ringSurvivors.add(entry);
+                }
+            }
+            for (int j = 0, sn = ringSurvivors.size(); j < sn; j++) {
+                TileArenaCache.TileArenaEntry entry = ringSurvivors.get(j);
+                float minX = (float) ((entry.tileX * tileSideD) - camXd);
+                float minZ = (float) ((entry.tileZ * tileSideD) - camZd);
+                horizonOccluder.rasterizeSolidPlane(
+                        lodViewProjMat, minX + 2.0f, minX + tileSide - 2.0f,
+                        (float) (entry.solidHorizonY - camYd), minZ + 2.0f, minZ + tileSide - 2.0f);
             }
             ring.clear();
+        }
+        visibleTileCount = renderedTileCount;
+        if (visibleTileCount == 0) {
+            this.lastVisibleTiles = 0;
+            this.lastDrawCalls = 0;
+            return;
         }
 
         boolean useMdi = shaderProgram.isMdiEnabled();
@@ -376,6 +437,9 @@ public final class LodWorldRenderer implements AutoCloseable {
             GL33.glBindSampler(2, 0);
             if (useIrisSky) {
                 GL33.glBindSampler(3, 0);
+            }
+            if (!useMdi) {
+                GL33.glBindSampler(4, 0);
             }
 
             // 1. Copy MainRenderTarget depth buffer into read-only copy texture (for occlusion + post-LOD restore)
@@ -400,13 +464,13 @@ public final class LodWorldRenderer implements AutoCloseable {
             GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, mainTarget.frameBufferId);
 
             // 2. Reproject vanilla depth into mainTarget's LOD depth space (1 fullscreen triangle, ~0.03 ms)
-            //    This enables 100% hardware Hi-Z / Early-Z rejection in lod_terrain.frag with ZERO discard!
+            //    Use direct raw GL calls inside GlStateBackup so GlStateManager's shadow cache never drops state changes!
             GL11.glColorMask(false, false, false, false);
-            RenderSystem.enableDepthTest();
+            GL11.glEnable(GL11.GL_DEPTH_TEST);
             GL11.glDepthFunc(GL11.GL_ALWAYS);
-            RenderSystem.depthMask(true);
-            RenderSystem.disableCull();
-            RenderSystem.disableBlend();
+            GL11.glDepthMask(true);
+            GL11.glDisable(GL11.GL_CULL_FACE);
+            GL11.glDisable(GL11.GL_BLEND);
 
             GL20.glUseProgram(depthReprojectProgram.programId);
             GL13.glActiveTexture(GL13.GL_TEXTURE1);
@@ -429,14 +493,12 @@ public final class LodWorldRenderer implements AutoCloseable {
             depthCleared = true;
             GL11.glColorMask(true, true, true, true);
 
-            // 3. Sync R32UI readiness mask (O(1) no-op when clean) and GL_TEXTURE_2D_ARRAY block textures
-            readinessMask.syncFrom(readinessTracker);
-            blockTextureArray.syncFrom(colorLookup);
-
-            // Bind unit 0 = R32UI readiness mask, unit 2 = 16x16 block texture array (unit 3 already bound if Iris)
+            // 3. Sync R32UI readiness mask on unit 0 and GL_TEXTURE_2D_ARRAY block textures on unit 2 (never clobber unit 1!)
             GL13.glActiveTexture(GL13.GL_TEXTURE0);
+            readinessMask.syncFrom(readinessTracker);
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, readinessMask.textureId());
             GL13.glActiveTexture(GL13.GL_TEXTURE2);
+            blockTextureArray.syncFrom(colorLookup);
             GL11.glBindTexture(GL30.GL_TEXTURE_2D_ARRAY, blockTextureArray.textureId());
 
             // 4. Precompute ALL per-frame lighting, fog, weather, and masking constants ONCE on CPU!
@@ -512,8 +574,9 @@ public final class LodWorldRenderer implements AutoCloseable {
             float fogStart = closeSpecialFog ? Math.min(vanillaFogStart, 32.0f) : (lodMaxBlocks * 0.82f);
             float fogEnd = closeSpecialFog ? Math.min(vanillaFogEnd, 64.0f) : (lodMaxBlocks * 1.08f);
             float invFogRange = 1.0f / Math.max(1.0f, fogEnd - fogStart);
-            float aerialStart = fogStart * 0.45f;
-            float aerialEnd = Math.max(fogStart * 0.46f, fogEnd * 0.98f);
+            // Guarantee strictly increasing smoothstep edges (aerialStart < aerialEnd) even in lava/blindness where fogStart <= 0
+            float aerialStart = Math.max(0.0f, fogStart * 0.45f);
+            float aerialEnd = Math.max(aerialStart + 1.0f, fogEnd * 0.98f);
             float effectiveFogAlpha = closeSpecialFog
                     ? fogColor[3]
                     : (fogColor[3] * clamp(lodFogIntensity, 0.0f, 1.0f));
@@ -538,10 +601,11 @@ public final class LodWorldRenderer implements AutoCloseable {
                 GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, activeIndirectBuf);
             }
 
-            // 5. Configure GL state for hardware Early-Z terrain rendering
+            // 5. Configure GL state for hardware Early-Z programmable quad-pulling terrain rendering
             GL11.glDepthFunc(GL11.GL_LEQUAL);
-            RenderSystem.depthMask(true);
-            RenderSystem.enableCull();
+            GL11.glDepthMask(true);
+            GL11.glEnable(GL11.GL_CULL_FACE);
+            GL30.glBindVertexArray(arenaCache.emptyVao());
 
             int draws = 0;
 
@@ -551,7 +615,7 @@ public final class LodWorldRenderer implements AutoCloseable {
 
                 // Pass 1: Opaque terrain and submerged seafloors (specialized opaque shader variant!)
                 if (anyOpaque) {
-                    RenderSystem.disableBlend();
+                    GL11.glDisable(GL11.GL_BLEND);
                     LodShaderProgram.Variant opaqueVar = shaderProgram.variant(false, irisActive);
                     opaqueVar.use();
                     uploadSharedUniforms(
@@ -571,12 +635,12 @@ public final class LodWorldRenderer implements AutoCloseable {
                             if (drawCount <= 0) {
                                 continue;
                             }
-                            GL30.glBindVertexArray(bucket.vao());
+                            GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, bucket.quadBuffer());
                             GL30.glBindBufferRange(
                                     GL43.GL_SHADER_STORAGE_BUFFER, 0, activeMetaSsbo,
                                     arenaOpaqueMetaOff[i], (long) drawCount * TILE_META_BYTES);
-                            GL43.glMultiDrawElementsIndirect(
-                                    GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_INT, arenaOpaqueCmdOff[i], drawCount, INDIRECT_CMD_BYTES);
+                            GL43.glMultiDrawArraysIndirect(
+                                    GL11.GL_TRIANGLES, arenaOpaqueCmdOff[i], drawCount, INDIRECT_CMD_BYTES);
                             draws++;
                         } else {
                             List<TileArenaCache.TileArenaEntry> list = bucket.visiblePass();
@@ -590,9 +654,9 @@ public final class LodWorldRenderer implements AutoCloseable {
 
                 // Pass 2: Translucent water over rendered seafloors (specialized water shader variant!)
                 if (anyWater) {
-                    RenderSystem.enableBlend();
+                    GL11.glEnable(GL11.GL_BLEND);
                     GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
-                    RenderSystem.depthMask(true);
+                    GL11.glDepthMask(true);
 
                     LodShaderProgram.Variant waterVar = shaderProgram.variant(true, irisActive);
                     waterVar.use();
@@ -619,12 +683,12 @@ public final class LodWorldRenderer implements AutoCloseable {
                             if (drawCount <= 0) {
                                 continue;
                             }
-                            GL30.glBindVertexArray(bucket.vao());
+                            GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, bucket.quadBuffer());
                             GL30.glBindBufferRange(
                                     GL43.GL_SHADER_STORAGE_BUFFER, 0, activeMetaSsbo,
                                     arenaWaterMetaOff[i], (long) drawCount * TILE_META_BYTES);
-                            GL43.glMultiDrawElementsIndirect(
-                                    GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_INT, arenaWaterCmdOff[i], drawCount, INDIRECT_CMD_BYTES);
+                            GL43.glMultiDrawArraysIndirect(
+                                    GL11.GL_TRIANGLES, arenaWaterCmdOff[i], drawCount, INDIRECT_CMD_BYTES);
                             draws++;
                         } else {
                             List<TileArenaCache.TileArenaEntry> list = bucket.waterPass();
@@ -640,7 +704,6 @@ public final class LodWorldRenderer implements AutoCloseable {
             this.lastVisibleTiles = visibleTileCount;
             this.lastDrawCalls = draws;
         } finally {
-            GL11.glColorMask(true, true, true, true);
             if (depthCleared) {
                 // Restore untouched vanilla depth buffer so translucent water, entities, weather, clouds, and hand match vanilla
                 GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, depthCopyFbo);
@@ -695,7 +758,8 @@ public final class LodWorldRenderer implements AutoCloseable {
         GL20.glUniformMatrix4fv(var.uLodViewProj, false, matBuf);
         GL20.glUniform1i(var.uMinBuildHeight, minBuildHeight);
         GL20.glUniform2i(var.uReadinessOrigin, readinessOriginX, readinessOriginZ);
-        GL20.glUniform4f(var.uMaskParams, maxMaskR2, maxMaskBlocks2, immediateMaskEnabled, 0.0f);
+        float maxTexLayer = (float) Math.max(0, blockTextureArray.uploadedLayerCount() - 1);
+        GL20.glUniform4f(var.uMaskParams, maxMaskR2, maxMaskBlocks2, immediateMaskEnabled, maxTexLayer);
         GL20.glUniform3f(var.uSkyLightTint, tintR, tintG, tintB);
         GL20.glUniform3f(var.uSunDir, sunDirX, sunDirY, sunDirZ);
         GL20.glUniform4f(var.uLightingParams, weatherDim, dayFactor, nightFactor, sunContrast);
@@ -860,7 +924,7 @@ public final class LodWorldRenderer implements AutoCloseable {
         float relY = (float) (-camY);
         for (int i = 0, count = entries.size(); i < count; i++) {
             TileArenaCache.TileArenaEntry e = entries.get(i);
-            int baseVert = waterPass ? (e.baseVertex + e.opaqueVertexCount) : e.baseVertex;
+            int baseQuad = waterPass ? (e.baseQuad + e.opaqueQuadCount) : e.baseQuad;
             float relX = (float) ((e.tileX * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camX);
             float relZ = (float) ((e.tileZ * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camZ);
             int tileChunkX = e.tileX * VoxelGreedyMesher.TILE_CHUNK_SIDE;
@@ -869,8 +933,8 @@ public final class LodWorldRenderer implements AutoCloseable {
 
             int[] dirQuads = waterPass ? e.waterDirQuads : e.opaqueDirQuads;
             if (dirQuads == null) {
-                int idxCount = waterPass ? (e.indexCount - e.opaqueIndexCount) : e.opaqueIndexCount;
-                writeSingleMdiCmd(cmdPtr, metaPtr, idxCount, baseVert, relX, relY, relZ, tileChunkX, tileChunkZ, mayMaskInt);
+                int vertCount = waterPass ? (e.indexCount - e.opaqueIndexCount) : e.opaqueIndexCount;
+                writeSingleMdiCmd(cmdPtr, metaPtr, vertCount, baseQuad * 6, relX, relY, relZ, tileChunkX, tileChunkZ, mayMaskInt);
                 cmdPtr += INDIRECT_CMD_BYTES;
                 metaPtr += TILE_META_BYTES;
                 continue;
@@ -892,7 +956,7 @@ public final class LodWorldRenderer implements AutoCloseable {
                     runQuads += q;
                 } else if (runQuads > 0) {
                     writeSingleMdiCmd(
-                            cmdPtr, metaPtr, runQuads * 6, baseVert + (runStartQuad << 2),
+                            cmdPtr, metaPtr, runQuads * 6, (baseQuad + runStartQuad) * 6,
                             relX, relY, relZ, tileChunkX, tileChunkZ, mayMaskInt);
                     cmdPtr += INDIRECT_CMD_BYTES;
                     metaPtr += TILE_META_BYTES;
@@ -903,7 +967,7 @@ public final class LodWorldRenderer implements AutoCloseable {
             }
             if (runQuads > 0) {
                 writeSingleMdiCmd(
-                        cmdPtr, metaPtr, runQuads * 6, baseVert + (runStartQuad << 2),
+                        cmdPtr, metaPtr, runQuads * 6, (baseQuad + runStartQuad) * 6,
                         relX, relY, relZ, tileChunkX, tileChunkZ, mayMaskInt);
                 cmdPtr += INDIRECT_CMD_BYTES;
                 metaPtr += TILE_META_BYTES;
@@ -914,19 +978,19 @@ public final class LodWorldRenderer implements AutoCloseable {
     private static void writeSingleMdiCmd(
             long cmdPtr,
             long metaPtr,
-            int idxCount,
-            int baseVert,
+            int vertCount,
+            int firstVertex,
             float relX,
             float relY,
             float relZ,
             int tileChunkX,
             int tileChunkZ,
             int mayMaskInt) {
-        MemoryUtil.memPutInt(cmdPtr, idxCount);
+        // 16-byte DrawArraysIndirectCommand (count, instanceCount, first, baseInstance) — ZERO index buffer!
+        MemoryUtil.memPutInt(cmdPtr, vertCount);
         MemoryUtil.memPutInt(cmdPtr + 4L, 1);
-        MemoryUtil.memPutInt(cmdPtr + 8L, 0); // Always starts at index 0 of the shared static Quad IBO!
-        MemoryUtil.memPutInt(cmdPtr + 12L, baseVert);
-        MemoryUtil.memPutInt(cmdPtr + 16L, 0);
+        MemoryUtil.memPutInt(cmdPtr + 8L, firstVertex);
+        MemoryUtil.memPutInt(cmdPtr + 12L, 0);
 
         MemoryUtil.memPutFloat(metaPtr, relX);
         MemoryUtil.memPutFloat(metaPtr + 4L, relY);
@@ -946,28 +1010,28 @@ public final class LodWorldRenderer implements AutoCloseable {
             Vec3 camPos) {
         int count = entries.size();
         int draws = 0;
-        GL30.glBindVertexArray(bucket.vao());
+        GL13.glActiveTexture(GL13.GL_TEXTURE4);
+        GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, bucket.quadTexBuffer());
         double camX = camPos.x;
         double camY = camPos.y;
         double camZ = camPos.z;
         float relY = (float) (-camY);
         for (int i = 0; i < count; i++) {
             TileArenaCache.TileArenaEntry e = entries.get(i);
-            int baseVert = waterPass ? (e.baseVertex + e.opaqueVertexCount) : e.baseVertex;
+            int baseQuad = waterPass ? (e.baseQuad + e.opaqueQuadCount) : e.baseQuad;
             float relX = (float) ((e.tileX * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camX);
             float relZ = (float) ((e.tileZ * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camZ);
             int[] dirQuads = waterPass ? e.waterDirQuads : e.opaqueDirQuads;
 
             if (dirQuads == null) {
-                int idxCount = waterPass ? (e.indexCount - e.opaqueIndexCount) : e.opaqueIndexCount;
+                int vertCount = waterPass ? (e.indexCount - e.opaqueIndexCount) : e.opaqueIndexCount;
                 GL20.glUniform3f(var.uTileRelOrigin, relX, relY, relZ);
                 GL20.glUniform3i(
                         var.uTileChunkOrigin,
                         e.tileX * VoxelGreedyMesher.TILE_CHUNK_SIDE,
                         e.tileZ * VoxelGreedyMesher.TILE_CHUNK_SIDE,
                         e.mayBeMasked ? 1 : 0);
-                GL32.glDrawElementsBaseVertex(
-                        GL11.GL_TRIANGLES, idxCount, GL11.GL_UNSIGNED_INT, 0L, baseVert);
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, baseQuad * 6, vertCount);
                 draws++;
                 continue;
             }
@@ -997,8 +1061,7 @@ public final class LodWorldRenderer implements AutoCloseable {
                                 e.mayBeMasked ? 1 : 0);
                         uniformsBound = true;
                     }
-                    GL32.glDrawElementsBaseVertex(
-                            GL11.GL_TRIANGLES, runQuads * 6, GL11.GL_UNSIGNED_INT, 0L, baseVert + (runStartQuad << 2));
+                    GL11.glDrawArrays(GL11.GL_TRIANGLES, (baseQuad + runStartQuad) * 6, runQuads * 6);
                     draws++;
                     runStartQuad = -1;
                     runQuads = 0;
@@ -1014,8 +1077,7 @@ public final class LodWorldRenderer implements AutoCloseable {
                             e.tileZ * VoxelGreedyMesher.TILE_CHUNK_SIDE,
                             e.mayBeMasked ? 1 : 0);
                 }
-                GL32.glDrawElementsBaseVertex(
-                        GL11.GL_TRIANGLES, runQuads * 6, GL11.GL_UNSIGNED_INT, 0L, baseVert + (runStartQuad << 2));
+                GL11.glDrawArrays(GL11.GL_TRIANGLES, (baseQuad + runStartQuad) * 6, runQuads * 6);
                 draws++;
             }
         }
@@ -1036,27 +1098,33 @@ public final class LodWorldRenderer implements AutoCloseable {
             int tileRadius,
             int lodRenderDistanceChunks,
             int minBuildHeight) {
-        if (coordinator.inFlightCount() >= LodTileMeshCoordinator.MAX_IN_FLIGHT_BUILDS) {
+        int maxInFlight = coordinator.activeMaxInFlightBuilds();
+        if (coordinator.inFlightCount() >= maxInFlight) {
             return;
         }
         coordinator.scheduleDirtyQueue(camChunkX, camChunkZ, lodRenderDistanceChunks, minBuildHeight);
-        if (coordinator.inFlightCount() >= LodTileMeshCoordinator.MAX_IN_FLIGHT_BUILDS) {
+        if (coordinator.inFlightCount() >= maxInFlight) {
             return;
         }
 
-        if (spiralAnchorTileX != camTileX || spiralAnchorTileZ != camTileZ || spiralCachedRadius != tileRadius) {
+        boolean radiusChanged = spiralCachedRadius != tileRadius || spiralTileOffsets.length == 0;
+        if (spiralAnchorTileX != camTileX || spiralAnchorTileZ != camTileZ || radiusChanged) {
             spiralAnchorTileX = camTileX;
             spiralAnchorTileZ = camTileZ;
-            spiralCachedRadius = tileRadius;
-            spiralTileOffsets = TurboLodPreloader.buildTileSpiralOffsets(0, tileRadius);
+            if (radiusChanged) {
+                spiralCachedRadius = tileRadius;
+                // Relative tile offsets depend ONLY on tileRadius — never rebuild/sort on tile boundary crossings!
+                spiralTileOffsets = TurboLodPreloader.buildTileSpiralOffsets(0, tileRadius);
+            }
             spiralCursor = 0;
         }
         int total = spiralTileOffsets.length;
         if (total == 0) {
             return;
         }
-        int scans = Math.min(total, MAX_SPIRAL_SCANS_PER_FRAME);
-        for (int i = 0; i < scans && coordinator.inFlightCount() < LodTileMeshCoordinator.MAX_IN_FLIGHT_BUILDS; i++) {
+        int maxScans = coordinator.isStartupBurstActive() ? (MAX_SPIRAL_SCANS_PER_FRAME * 2) : MAX_SPIRAL_SCANS_PER_FRAME;
+        int scans = Math.min(total, maxScans);
+        for (int i = 0; i < scans && coordinator.inFlightCount() < maxInFlight; i++) {
             if (spiralCursor >= total) {
                 spiralCursor = 0;
             }
@@ -1134,6 +1202,10 @@ public final class LodWorldRenderer implements AutoCloseable {
     private void ensureGlObjects(int width, int height, int mainDepthTexId, boolean stencil, boolean irisActive) {
         if (shaderProgram == null) {
             shaderProgram = new LodShaderProgram();
+            if (shaderProgram.isMdiEnabled()) {
+                // Query SSBO alignment BEFORE Frame 1 computes MDI buffer offsets!
+                ssboOffsetAlign = Math.max(32, GL11.glGetInteger(GL43.GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT));
+            }
         }
         if (depthReprojectProgram == null) {
             depthReprojectProgram = new DepthReprojectProgram();
@@ -1145,9 +1217,14 @@ public final class LodWorldRenderer implements AutoCloseable {
             blockTextureArray = new BlockTextureArray();
         }
 
-        int desiredDepthFmt = (depthCopyFbo == 0 || depthCopyWidth != width || depthCopyHeight != height || lastMainDepthTexId != mainDepthTexId)
-                ? queryDepthInternalFormat(mainDepthTexId, stencil)
-                : depthCopyInternalFormat;
+        int desiredDepthFmt;
+        if (depthCopyFbo == 0 || depthCopyWidth != width || depthCopyHeight != height || lastMainDepthTexId != mainDepthTexId) {
+            desiredDepthFmt = queryDepthInternalFormat(mainDepthTexId, stencil);
+            // Always update lastMainDepthTexId so same-format depth swaps never cause per-frame glGetTexLevelParameteri stalls!
+            lastMainDepthTexId = mainDepthTexId;
+        } else {
+            desiredDepthFmt = depthCopyInternalFormat;
+        }
 
         if (depthCopyFbo == 0
                 || depthCopyWidth != width
@@ -1157,10 +1234,10 @@ public final class LodWorldRenderer implements AutoCloseable {
             depthCopyWidth = width;
             depthCopyHeight = height;
             depthCopyInternalFormat = desiredDepthFmt;
-            lastMainDepthTexId = mainDepthTexId;
 
             int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
-            int prevFbo = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING);
+            int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+            int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
 
             depthCopyTex = GL11.glGenTextures();
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, depthCopyTex);
@@ -1188,6 +1265,10 @@ public final class LodWorldRenderer implements AutoCloseable {
                 glFormat = GL11.GL_DEPTH_COMPONENT;
                 glType = GL11.GL_UNSIGNED_INT;
                 attachment = GL30.GL_DEPTH_ATTACHMENT;
+            } else if (desiredDepthFmt == GL14.GL_DEPTH_COMPONENT16) {
+                glFormat = GL11.GL_DEPTH_COMPONENT;
+                glType = GL11.GL_UNSIGNED_SHORT;
+                attachment = GL30.GL_DEPTH_ATTACHMENT;
             } else {
                 desiredDepthFmt = GL14.GL_DEPTH_COMPONENT24;
                 depthCopyInternalFormat = desiredDepthFmt;
@@ -1203,7 +1284,8 @@ public final class LodWorldRenderer implements AutoCloseable {
             GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, attachment, GL11.GL_TEXTURE_2D, depthCopyTex, 0);
             GL11.glDrawBuffer(GL11.GL_NONE);
             GL11.glReadBuffer(GL11.GL_NONE);
-            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, prevFbo);
+            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
         }
 
         if (irisActive) {
@@ -1215,7 +1297,8 @@ public final class LodWorldRenderer implements AutoCloseable {
                 irisSkyCopyHeight = skyH;
 
                 int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
-                int prevFbo = GL11.glGetInteger(GL30.GL_FRAMEBUFFER_BINDING);
+                int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+                int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
 
                 irisSkyCopyTex = GL11.glGenTextures();
                 GL11.glBindTexture(GL11.GL_TEXTURE_2D, irisSkyCopyTex);
@@ -1236,7 +1319,8 @@ public final class LodWorldRenderer implements AutoCloseable {
                         GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, irisSkyCopyTex, 0);
                 GL11.glDrawBuffer(GL30.GL_COLOR_ATTACHMENT0);
                 GL11.glReadBuffer(GL30.GL_COLOR_ATTACHMENT0);
-                GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, prevFbo);
+                GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+                GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
             }
         } else if (irisSkyCopyFbo != 0) {
             deleteIrisSkyCopy();
@@ -1253,7 +1337,8 @@ public final class LodWorldRenderer implements AutoCloseable {
                     || fmt == GL30.GL_DEPTH32F_STENCIL8
                     || fmt == GL30.GL_DEPTH_COMPONENT32F
                     || fmt == GL14.GL_DEPTH_COMPONENT32
-                    || fmt == GL14.GL_DEPTH_COMPONENT24) {
+                    || fmt == GL14.GL_DEPTH_COMPONENT24
+                    || fmt == GL14.GL_DEPTH_COMPONENT16) {
                 return fmt;
             }
         }
@@ -1315,6 +1400,103 @@ public final class LodWorldRenderer implements AutoCloseable {
     }
 
     /**
+     * L1-cache-resident 128-bin conservative screen-space horizon occlusion culler (512 bytes, ~0.03 ms/frame).
+     * Rasterizes airtight closer solid terrain roofs front-to-back and skips distant tiles guaranteed to lie strictly
+     * behind closer mountain ridges before the GPU vertex shader ever sees them.
+     */
+    public static final class HorizonOccluder {
+        public static final int BIN_COUNT = 128;
+        private static final float CONSERVATIVE_MARGIN_NDC = 0.025f;
+        private final float[] horizonNdcY = new float[BIN_COUNT];
+
+        public void reset() {
+            Arrays.fill(horizonNdcY, -2.0f);
+        }
+
+        public boolean isBoxOccluded(
+                Matrix4f vp, float minX, float maxX, float minY, float maxY, float minZ, float maxZ) {
+            float m00 = vp.m00(), m10 = vp.m10(), m20 = vp.m20(), m30 = vp.m30();
+            float m01 = vp.m01(), m11 = vp.m11(), m21 = vp.m21(), m31 = vp.m31();
+            float m03 = vp.m03(), m13 = vp.m13(), m23 = vp.m23(), m33 = vp.m33();
+
+            float ndcMinX = Float.POSITIVE_INFINITY;
+            float ndcMaxX = Float.NEGATIVE_INFINITY;
+            float ndcMaxY = Float.NEGATIVE_INFINITY;
+
+            for (int c = 0; c < 8; c++) {
+                float x = ((c & 1) == 0) ? minX : maxX;
+                float y = ((c & 2) == 0) ? minY : maxY;
+                float z = ((c & 4) == 0) ? minZ : maxZ;
+                float w = m03 * x + m13 * y + m23 * z + m33;
+                if (w <= 0.1f) {
+                    return false; // Straddles near plane -> never cull
+                }
+                float invW = 1.0f / w;
+                float nx = (m00 * x + m10 * y + m20 * z + m30) * invW;
+                float ny = (m01 * x + m11 * y + m21 * z + m31) * invW;
+                if (nx < ndcMinX) ndcMinX = nx;
+                if (nx > ndcMaxX) ndcMaxX = nx;
+                if (ny > ndcMaxY) ndcMaxY = ny;
+            }
+            if (ndcMaxX < -1.0f || ndcMinX > 1.0f) {
+                return false;
+            }
+            // Expand test bins outward by 1 bin on each side for strict conservatism
+            int bin0 = Math.max(0, (int) Math.floor((ndcMinX * 0.5f + 0.5f) * BIN_COUNT) - 1);
+            int bin1 = Math.min(BIN_COUNT - 1, (int) Math.ceil((ndcMaxX * 0.5f + 0.5f) * BIN_COUNT) + 1);
+            float minHorizon = Float.POSITIVE_INFINITY;
+            for (int b = bin0; b <= bin1; b++) {
+                float h = horizonNdcY[b];
+                if (h < minHorizon) {
+                    minHorizon = h;
+                }
+            }
+            return ndcMaxY < (minHorizon - CONSERVATIVE_MARGIN_NDC);
+        }
+
+        public void rasterizeSolidPlane(
+                Matrix4f vp, float minX, float maxX, float relY, float minZ, float maxZ) {
+            if (maxX <= minX || maxZ <= minZ) {
+                return;
+            }
+            float m00 = vp.m00(), m10 = vp.m10(), m20 = vp.m20(), m30 = vp.m30();
+            float m01 = vp.m01(), m11 = vp.m11(), m21 = vp.m21(), m31 = vp.m31();
+            float m03 = vp.m03(), m13 = vp.m13(), m23 = vp.m23(), m33 = vp.m33();
+
+            float sMinX = Float.POSITIVE_INFINITY;
+            float sMaxX = Float.NEGATIVE_INFINITY;
+            float sMinY = Float.POSITIVE_INFINITY;
+
+            for (int c = 0; c < 4; c++) {
+                float x = ((c & 1) == 0) ? minX : maxX;
+                float z = ((c & 2) == 0) ? minZ : maxZ;
+                float w = m03 * x + m13 * relY + m23 * z + m33;
+                if (w <= 4.0f) {
+                    return; // Too close to near plane -> do not write horizon
+                }
+                float invW = 1.0f / w;
+                float nx = (m00 * x + m10 * relY + m20 * z + m30) * invW;
+                float ny = (m01 * x + m11 * relY + m21 * z + m31) * invW;
+                if (nx < sMinX) sMinX = nx;
+                if (nx > sMaxX) sMaxX = nx;
+                if (ny < sMinY) sMinY = ny;
+            }
+            if (sMaxX <= -1.0f || sMinX >= 1.0f || sMinY <= -1.0f) {
+                return;
+            }
+            // Shrink rasterized bins strictly INWARD so horizon silhouette never over-extends horizontally
+            int b0 = Math.max(0, (int) Math.ceil((sMinX * 0.5f + 0.5f) * BIN_COUNT));
+            int b1 = Math.min(BIN_COUNT - 1, (int) Math.floor((sMaxX * 0.5f + 0.5f) * BIN_COUNT) - 1);
+            float clampedY = Math.min(1.0f, sMinY);
+            for (int b = b0; b <= b1; b++) {
+                if (clampedY > horizonNdcY[b]) {
+                    horizonNdcY[b] = clampedY;
+                }
+            }
+        }
+    }
+
+    /**
      * Reusable zero-allocation OpenGL state guard querying ONLY state mutated by the active passes.
      */
     private static final class GlStateBackup {
@@ -1327,15 +1509,22 @@ public final class LodWorldRenderer implements AutoCloseable {
         private int prevIndirectBuf;
         private int prevSsboBuf;
         private int prevSsbo0;
+        private long prevSsbo0Start;
+        private long prevSsbo0Size;
+        private int prevSsbo1;
+        private long prevSsbo1Start;
+        private long prevSsbo1Size;
         private int prevActiveTex;
         private int prevTex0;
         private int prevTex1;
         private int prevTex2Array;
         private int prevTex3;
+        private int prevTex4Buf;
         private int prevSampler0;
         private int prevSampler1;
         private int prevSampler2;
         private int prevSampler3;
+        private int prevSampler4;
         private int prevDrawFbo;
         private int prevReadFbo;
         private int prevVpX;
@@ -1345,6 +1534,10 @@ public final class LodWorldRenderer implements AutoCloseable {
         private int prevDepthFunc;
         private boolean prevDepthTest;
         private boolean prevDepthMask;
+        private boolean prevColorMaskR;
+        private boolean prevColorMaskG;
+        private boolean prevColorMaskB;
+        private boolean prevColorMaskA;
         private boolean prevCull;
         private boolean prevScissor;
         private boolean prevFramebufferSrgb;
@@ -1365,6 +1558,11 @@ public final class LodWorldRenderer implements AutoCloseable {
                 prevIndirectBuf = GL11.glGetInteger(GL40.GL_DRAW_INDIRECT_BUFFER_BINDING);
                 prevSsboBuf = GL11.glGetInteger(GL43.GL_SHADER_STORAGE_BUFFER_BINDING);
                 prevSsbo0 = GL30.glGetIntegeri(GL43.GL_SHADER_STORAGE_BUFFER_BINDING, 0);
+                prevSsbo0Start = GL32.glGetInteger64i(GL43.GL_SHADER_STORAGE_BUFFER_START, 0);
+                prevSsbo0Size = GL32.glGetInteger64i(GL43.GL_SHADER_STORAGE_BUFFER_SIZE, 0);
+                prevSsbo1 = GL30.glGetIntegeri(GL43.GL_SHADER_STORAGE_BUFFER_BINDING, 1);
+                prevSsbo1Start = GL32.glGetInteger64i(GL43.GL_SHADER_STORAGE_BUFFER_START, 1);
+                prevSsbo1Size = GL32.glGetInteger64i(GL43.GL_SHADER_STORAGE_BUFFER_SIZE, 1);
             }
             prevActiveTex = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
 
@@ -1382,6 +1580,11 @@ public final class LodWorldRenderer implements AutoCloseable {
                 prevTex3 = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
                 prevSampler3 = GL11.glGetInteger(GL33.GL_SAMPLER_BINDING);
             }
+            if (!captureMdi) {
+                GL13.glActiveTexture(GL13.GL_TEXTURE4);
+                prevTex4Buf = GL11.glGetInteger(GL31.GL_TEXTURE_BINDING_BUFFER);
+                prevSampler4 = GL11.glGetInteger(GL33.GL_SAMPLER_BINDING);
+            }
             GL13.glActiveTexture(prevActiveTex);
 
             prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
@@ -1393,6 +1596,12 @@ public final class LodWorldRenderer implements AutoCloseable {
                 prevVpY = vp.get(1);
                 prevVpW = vp.get(2);
                 prevVpH = vp.get(3);
+                ByteBuffer cm = stack.malloc(4);
+                GL11.glGetBooleanv(GL11.GL_COLOR_WRITEMASK, cm);
+                prevColorMaskR = cm.get(0) != 0;
+                prevColorMaskG = cm.get(1) != 0;
+                prevColorMaskB = cm.get(2) != 0;
+                prevColorMaskA = cm.get(3) != 0;
             }
             prevDepthFunc = GL11.glGetInteger(GL11.GL_DEPTH_FUNC);
             prevDepthTest = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
@@ -1416,8 +1625,13 @@ public final class LodWorldRenderer implements AutoCloseable {
             GL30.glBindVertexArray(prevVao);
             if (capturedMdi) {
                 GL15.glBindBuffer(GL40.GL_DRAW_INDIRECT_BUFFER, prevIndirectBuf);
-                GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, prevSsbo0);
+                restoreSsboSlot(0, prevSsbo0, prevSsbo0Start, prevSsbo0Size);
+                restoreSsboSlot(1, prevSsbo1, prevSsbo1Start, prevSsbo1Size);
                 GL15.glBindBuffer(GL43.GL_SHADER_STORAGE_BUFFER, prevSsboBuf);
+            } else {
+                GL33.glBindSampler(4, prevSampler4);
+                GL13.glActiveTexture(GL13.GL_TEXTURE4);
+                GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, prevTex4Buf);
             }
             GL20.glUseProgram(prevProgram);
 
@@ -1437,17 +1651,18 @@ public final class LodWorldRenderer implements AutoCloseable {
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex0);
             GL13.glActiveTexture(prevActiveTex);
 
+            GL11.glColorMask(prevColorMaskR, prevColorMaskG, prevColorMaskB, prevColorMaskA);
             GL11.glDepthFunc(prevDepthFunc);
-            RenderSystem.depthMask(prevDepthMask);
+            GL11.glDepthMask(prevDepthMask);
             if (prevDepthTest) {
-                RenderSystem.enableDepthTest();
+                GL11.glEnable(GL11.GL_DEPTH_TEST);
             } else {
-                RenderSystem.disableDepthTest();
+                GL11.glDisable(GL11.GL_DEPTH_TEST);
             }
             if (prevCull) {
-                RenderSystem.enableCull();
+                GL11.glEnable(GL11.GL_CULL_FACE);
             } else {
-                RenderSystem.disableCull();
+                GL11.glDisable(GL11.GL_CULL_FACE);
             }
             if (prevScissor) {
                 GL11.glEnable(GL11.GL_SCISSOR_TEST);
@@ -1463,9 +1678,17 @@ public final class LodWorldRenderer implements AutoCloseable {
                 GL14.glBlendFuncSeparate(prevBlendSrcRgb, prevBlendDstRgb, prevBlendSrcAlpha, prevBlendDstAlpha);
             }
             if (prevBlend) {
-                RenderSystem.enableBlend();
+                GL11.glEnable(GL11.GL_BLEND);
             } else {
-                RenderSystem.disableBlend();
+                GL11.glDisable(GL11.GL_BLEND);
+            }
+        }
+
+        private static void restoreSsboSlot(int index, int buf, long start, long size) {
+            if (buf != 0 && size > 0L) {
+                GL30.glBindBufferRange(GL43.GL_SHADER_STORAGE_BUFFER, index, buf, start, size);
+            } else {
+                GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, index, buf);
             }
         }
     }

@@ -30,6 +30,7 @@ public final class VovklodConfig {
     public final ModConfigSpec.IntValue turboPreloadRadiusChunks;
     public final ModConfigSpec.IntValue turboPreloadConcurrency;
     public final ModConfigSpec.IntValue turboPreloadMaxServerMspt;
+    public final ModConfigSpec.IntValue startupPreloadBudgetMs;
 
     private VovklodConfig(ModConfigSpec.Builder builder) {
         builder.push("vovklod");
@@ -102,6 +103,11 @@ public final class VovklodConfig {
                 .comment("Pause background LOD preloading when smoothed integrated-server MSPT exceeds this threshold")
                 .translation("vovklod.config.turboPreloadMaxServerMspt")
                 .defineInRange("turboPreloadMaxServerMspt", 40, 15, 100);
+
+        this.startupPreloadBudgetMs = builder
+                .comment("Max time budget in milliseconds to pre-generate and pre-mesh the 360-degree LOD horizon during world load (0 = disable)")
+                .translation("vovklod.config.startupPreloadBudgetMs")
+                .defineInRange("startupPreloadBudgetMs", 2000, 0, 15000);
         builder.pop();
     }
 }

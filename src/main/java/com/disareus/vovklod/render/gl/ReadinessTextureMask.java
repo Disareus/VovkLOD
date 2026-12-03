@@ -23,6 +23,7 @@ public final class ReadinessTextureMask implements AutoCloseable {
     private boolean closed;
 
     public ReadinessTextureMask() {
+        int prevTex2D = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         this.textureId = GL11.glGenTextures();
         this.fullUploadBuf = MemoryUtil.memAllocInt(ChunkReadinessTracker.WINDOW_SIDE * ChunkReadinessTracker.WINDOW_SIDE);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, textureId);
@@ -42,7 +43,7 @@ public final class ReadinessTextureMask implements AutoCloseable {
                 GL30.GL_RED_INTEGER,
                 GL11.GL_UNSIGNED_INT,
                 (IntBuffer) null);
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex2D);
     }
 
     public int textureId() {

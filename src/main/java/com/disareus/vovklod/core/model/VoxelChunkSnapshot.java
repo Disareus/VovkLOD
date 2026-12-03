@@ -7,6 +7,9 @@ import java.util.Objects;
  * Immutable pure-Java 3D voxel snapshot of one chunk column partitioned into {@code 16x16x16} {@link VoxelSection}s.
  */
 public final class VoxelChunkSnapshot {
+    private static final CanonicalPalette EMPTY_BLOCK_PALETTE = CanonicalPalette.forBlocks("minecraft:air");
+    private static final CanonicalPalette EMPTY_BIOME_PALETTE = CanonicalPalette.forBiomes("minecraft:plains");
+
     private final int chunkX;
     private final int chunkZ;
     private final int minSectionY;
@@ -14,6 +17,7 @@ public final class VoxelChunkSnapshot {
     private final CanonicalPalette blockPalette;
     private final CanonicalPalette biomePalette;
     private final VoxelSection[] sections;
+    private final int nonEmptySectionCount;
 
     public VoxelChunkSnapshot(
             int chunkX,
@@ -38,9 +42,15 @@ public final class VoxelChunkSnapshot {
         this.blockPalette = Objects.requireNonNull(blockPalette, "blockPalette");
         this.biomePalette = Objects.requireNonNull(biomePalette, "biomePalette");
         this.sections = new VoxelSection[sectionCount];
+        int nonEmpty = 0;
         for (int i = 0; i < sectionCount; i++) {
-            this.sections[i] = sections[i] != null ? sections[i] : VoxelSection.EMPTY;
+            VoxelSection s = sections[i] != null ? sections[i] : VoxelSection.EMPTY;
+            this.sections[i] = s;
+            if (!s.isEmpty()) {
+                nonEmpty++;
+            }
         }
+        this.nonEmptySectionCount = nonEmpty;
     }
 
     public static VoxelChunkSnapshot empty(int chunkX, int chunkZ, int minSectionY, int sectionCount) {
@@ -51,8 +61,8 @@ public final class VoxelChunkSnapshot {
                 chunkZ,
                 minSectionY,
                 sectionCount,
-                new CanonicalPalette("minecraft:air"),
-                new CanonicalPalette("minecraft:plains"),
+                EMPTY_BLOCK_PALETTE,
+                EMPTY_BIOME_PALETTE,
                 emptySections);
     }
 
@@ -108,12 +118,6 @@ public final class VoxelChunkSnapshot {
     }
 
     public int nonEmptySectionCount() {
-        int count = 0;
-        for (VoxelSection s : sections) {
-            if (!s.isEmpty()) {
-                count++;
-            }
-        }
-        return count;
+        return nonEmptySectionCount;
     }
 }

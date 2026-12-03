@@ -74,4 +74,11 @@ public interface ColorResolver {
     default boolean isGrassOverlaySide(String blockId, boolean isTopFace) {
         return false;
     }
+
+    /**
+     * Returns {@code true} when the block is leaf/foliage geometry eligible for sunlit canopy shading.
+     */
+    default boolean isFoliage(String blockId) {
+        return false;
+    }
 }

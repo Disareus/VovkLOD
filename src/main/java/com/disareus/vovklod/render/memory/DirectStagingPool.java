@@ -68,10 +68,19 @@ public final class DirectStagingPool implements AutoCloseable {
 
         this.availableSlots = new ArrayBlockingQueue<>(cappedCount);
         this.allSlots = new StagingSlot[cappedCount];
-        for (int i = 0; i < cappedCount; i++) {
-            StagingSlot slot = new StagingSlot(vertexSlotBytes, indexSlotBytes);
-            this.allSlots[i] = slot;
-            this.availableSlots.add(slot);
+        try {
+            for (int i = 0; i < cappedCount; i++) {
+                StagingSlot slot = new StagingSlot(vertexSlotBytes, indexSlotBytes);
+                this.allSlots[i] = slot;
+                this.availableSlots.add(slot);
+            }
+        } catch (Throwable t) {
+            for (StagingSlot slot : this.allSlots) {
+                if (slot != null) {
+                    slot.freeOnce();
+                }
+            }
+            throw t;
         }
         this.totalAllocatedBytes.set((long) cappedCount * bytesPerSlot);
     }
@@ -95,10 +104,9 @@ public final class DirectStagingPool implements AutoCloseable {
     }
 
     public void release(StagingSlot slot) {
-        if (slot == null) {
+        if (slot == null || !slot.checkedOut.compareAndSet(true, false)) {
             return;
         }
-        slot.checkedOut.set(false);
         if (closed.get()) {
             // Defer native free until in-flight worker finishes so off-heap Use-After-Free is impossible
             slot.freeOnce();

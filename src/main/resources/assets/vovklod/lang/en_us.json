@@ -20,11 +20,13 @@
   "vovklod.config.turboPreloadRadiusChunks": "Turbo LOD Preload Radius (chunks)",
   "vovklod.config.turboPreloadConcurrency": "Turbo LOD Preload Concurrency",
   "vovklod.config.turboPreloadMaxServerMspt": "Turbo LOD Max Server MSPT",
+  "vovklod.config.startupPreloadBudgetMs": "World-Load LOD Pre-Warm Budget (ms)",
   "vovklod.hud.stats": "VovKLod: tiles=%s/%s | vram=%sMB | staging=%sMB | masked=%s | turboGen=%s (+%s)",
   "vovklod.command.debug.overlay": "VovKLod debug overlay: %s",
   "vovklod.command.debug.stats": "VovKLod Stats — Tiles: %s/%s | VRAM: %s MB | Staging: %s MB | Draws: %s | Masked: %s | DropBurst: %s | Turbo: %s gen (%s active)",
   "vovklod.command.turbo.set": "VovKLod Turbo Preloader mode set to: %s",
   "vovklod.command.purge.started": "Purging VovKLod cache for the current Overworld session...",
   "vovklod.command.purge.completed": "VovKLod cache purged; active chunks re-queued.",
-  "vovklod.command.purge.unavailable": "VovKLod session is inactive; cache purge skipped."
+  "vovklod.command.purge.unavailable": "VovKLod session is inactive; cache purge skipped.",
+  "vovklod.command.session.unavailable": "VovKLod session is not active (requires singleplayer Overworld)."
 }

@@ -76,27 +76,28 @@ public final class VovklodConfigScreen extends Screen {
     }
 
     private void resetDraftDefaults() {
-        this.enableRendering = true;
-        this.lodRenderDistanceChunks = 128;
-        this.lodBlockQuality = LodBlockQuality.HIGH;
-        this.lodTextureDetail = 1.0;
-        this.disableVanillaChunkFog = true;
-        this.lodFogIntensity = 0.35;
-        this.enableIrisCompat = true;
-        this.irisShaderBrightness = 1.0;
+        this.enableRendering = VovklodConfig.CLIENT.enableRendering.getDefault();
+        this.lodRenderDistanceChunks = VovklodConfig.CLIENT.lodRenderDistanceChunks.getDefault();
+        this.lodBlockQuality = VovklodConfig.CLIENT.lodBlockQuality.getDefault();
+        this.lodTextureDetail = VovklodConfig.CLIENT.lodTextureDetail.getDefault();
+        this.disableVanillaChunkFog = VovklodConfig.CLIENT.disableVanillaChunkFog.getDefault();
+        this.lodFogIntensity = VovklodConfig.CLIENT.lodFogIntensity.getDefault();
+        this.enableIrisCompat = VovklodConfig.CLIENT.enableIrisCompat.getDefault();
+        this.irisShaderBrightness = VovklodConfig.CLIENT.irisShaderBrightness.getDefault();
 
-        this.turboPreloadMode = TurboPreloadMode.TURBO;
-        this.turboPreloadRadiusChunks = 128;
-        this.turboPreloadConcurrency = 16;
-        this.turboPreloadMaxServerMspt = 40;
-        this.enableCapture = true;
-        this.maxCacheSizeMb = 2048;
+        this.turboPreloadMode = VovklodConfig.CLIENT.turboPreloadMode.getDefault();
+        this.turboPreloadRadiusChunks = VovklodConfig.CLIENT.turboPreloadRadiusChunks.getDefault();
+        this.turboPreloadConcurrency = VovklodConfig.CLIENT.turboPreloadConcurrency.getDefault();
+        this.turboPreloadMaxServerMspt = VovklodConfig.CLIENT.turboPreloadMaxServerMspt.getDefault();
+        this.enableCapture = VovklodConfig.CLIENT.enableCapture.getDefault();
+        this.maxCacheSizeMb = VovklodConfig.CLIENT.maxCacheSizeMb.getDefault();
     }
 
     @Override
     protected void init() {
         this.clearWidgets();
-        this.colWidth = Math.max(150, Math.min(210, (this.width - 36 - COL_GAP) / 2));
+        int maxAllowedCol = Math.max(80, (this.width - 24 - COL_GAP) / 2);
+        this.colWidth = Math.min(210, maxAllowedCol);
         int totalW = colWidth * 2 + COL_GAP;
         this.leftColX = (this.width - totalW) / 2;
         this.rightColX = leftColX + colWidth + COL_GAP;
@@ -347,7 +348,8 @@ public final class VovklodConfigScreen extends Screen {
         @Override
         protected void applyValue() {
             double raw = min + this.value * (max - min);
-            this.current = Math.round(raw * 20.0) / 20.0; // snap to 5% increments
+            double snapped = Math.round(raw * 20.0) / 20.0; // snap to 5% increments
+            this.current = Math.max(min, Math.min(max, snapped));
             onChange.accept(this.current);
             updateMessage();
         }
