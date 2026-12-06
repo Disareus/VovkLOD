@@ -31,6 +31,7 @@ public final class TileArenaCache implements AutoCloseable {
         final int quadTexBuffer;
         final BufferArenaAllocator quadAlloc;
         final List<TileArenaEntry> visiblePass = new ArrayList<>(512);
+        final List<TileArenaEntry> cutoutPass = new ArrayList<>(256);
         final List<TileArenaEntry> waterPass = new ArrayList<>(256);
 
         private ArenaBucket(int id, int quadBuffer, int quadTexBuffer) {
@@ -52,6 +53,10 @@ public final class TileArenaCache implements AutoCloseable {
             return visiblePass;
         }
 
+        public List<TileArenaEntry> cutoutPass() {
+            return cutoutPass;
+        }
+
         public List<TileArenaEntry> waterPass() {
             return waterPass;
         }
@@ -69,8 +74,10 @@ public final class TileArenaCache implements AutoCloseable {
         public final int baseQuad;
         public final int quadCount;
         public final int opaqueQuadCount;
+        public final int cutoutQuadCount;
         public final int indexCount;
         public final int opaqueIndexCount;
+        public final int cutoutIndexCount;
         public final int stride;
         public final long byteSize;
         public final int minWorldY;
@@ -92,8 +99,10 @@ public final class TileArenaCache implements AutoCloseable {
                 int baseQuad,
                 int quadCount,
                 int opaqueQuadCount,
+                int cutoutQuadCount,
                 int indexCount,
                 int opaqueIndexCount,
+                int cutoutIndexCount,
                 int stride,
                 long byteSize,
                 int minWorldY,
@@ -110,8 +119,10 @@ public final class TileArenaCache implements AutoCloseable {
             this.baseQuad = baseQuad;
             this.quadCount = quadCount;
             this.opaqueQuadCount = opaqueQuadCount;
+            this.cutoutQuadCount = cutoutQuadCount;
             this.indexCount = indexCount;
             this.opaqueIndexCount = opaqueIndexCount;
+            this.cutoutIndexCount = cutoutIndexCount;
             this.stride = stride;
             this.byteSize = byteSize;
             this.minWorldY = minWorldY;
@@ -157,6 +168,10 @@ public final class TileArenaCache implements AutoCloseable {
 
         public int opaqueIndexCount() {
             return opaqueIndexCount;
+        }
+
+        public int cutoutIndexCount() {
+            return cutoutIndexCount;
         }
 
         public int stride() {
@@ -278,8 +293,26 @@ public final class TileArenaCache implements AutoCloseable {
             int[] opaqueDirQuads,
             int[] waterDirQuads) {
         return uploadTile(
-                tileX, tileZ, stride, quadData, indexData, indexCount, opaqueIndexCount,
+                tileX, tileZ, stride, quadData, indexData, indexCount, opaqueIndexCount, 0,
                 minWorldY, maxWorldY, Integer.MIN_VALUE, opaqueDirQuads, waterDirQuads);
+    }
+
+    public TileArenaEntry uploadTile(
+            int tileX,
+            int tileZ,
+            int stride,
+            ByteBuffer quadData,
+            ByteBuffer indexData,
+            int indexCount,
+            int opaqueIndexCount,
+            int minWorldY,
+            int maxWorldY,
+            int solidHorizonY,
+            int[] opaqueDirQuads,
+            int[] waterDirQuads) {
+        return uploadTile(
+                tileX, tileZ, stride, quadData, indexData, indexCount, opaqueIndexCount, 0,
+                minWorldY, maxWorldY, solidHorizonY, opaqueDirQuads, waterDirQuads);
     }
 
     /**
@@ -294,6 +327,7 @@ public final class TileArenaCache implements AutoCloseable {
             ByteBuffer indexData,
             int indexCount,
             int opaqueIndexCount,
+            int cutoutIndexCount,
             int minWorldY,
             int maxWorldY,
             int solidHorizonY,
@@ -305,6 +339,7 @@ public final class TileArenaCache implements AutoCloseable {
             return null;
         }
         int opaqueQuads = opaqueIndexCount / 6;
+        int cutoutQuads = Math.max(0, cutoutIndexCount / 6);
 
         long tileKey = TileVramCache.packTileKey(tileX, tileZ);
         TileArenaEntry existing = entryMap.get(tileKey);
@@ -380,8 +415,8 @@ public final class TileArenaCache implements AutoCloseable {
         int listIdx = entryList.size();
         TileArenaEntry entry = new TileArenaEntry(
                 tileKey, tileX, tileZ, bucket,
-                slice.baseQuad, quadCount, opaqueQuads,
-                indexCount, opaqueIndexCount,
+                slice.baseQuad, quadCount, opaqueQuads, cutoutQuads,
+                indexCount, opaqueIndexCount, cutoutIndexCount,
                 stride, quadBytes, minWorldY, maxWorldY, solidHorizonY,
                 validOpaqueDirs, validWaterDirs, listIdx, frameCounter);
         entryMap.put(tileKey, entry);

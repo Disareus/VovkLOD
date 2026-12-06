@@ -19,6 +19,7 @@ import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.BushBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.DataLayer;
@@ -69,11 +70,14 @@ public final class LiveChunkSnapshotExtractor {
         }
         BlockCategory cat = classifyBlock(state);
         if (cat == BlockCategory.IGNORED_NON_SOLID) {
-            info = new CachedBlockInfo(cat, "", 0, false, false);
+            int emission = state.getLightEmission(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            info = new CachedBlockInfo(cat, "", emission, false, false);
         } else {
             String key = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
             int emission = state.getLightEmission(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
-            info = new CachedBlockInfo(cat, key, emission, isSurfaceOrFoliageBlock(key), isCanopyBlock(key));
+            boolean isFlora = (cat == BlockCategory.OPAQUE_FLORA);
+            info = new CachedBlockInfo(
+                    cat, key, emission, isFlora || isSurfaceOrFoliageBlock(key), isFlora || isCanopyBlock(key));
         }
         if (GLOBAL_BLOCK_CACHE.size() < 32768) {
             GLOBAL_BLOCK_CACHE.putIfAbsent(state, info);
@@ -88,6 +92,7 @@ public final class LiveChunkSnapshotExtractor {
     public enum BlockCategory {
         OPAQUE_WATER,
         OPAQUE_TERRAIN,
+        OPAQUE_FLORA,
         IGNORED_NON_SOLID
     }
 
@@ -170,6 +175,30 @@ public final class LiveChunkSnapshotExtractor {
         if (pendingUncaptured.remove(key)) {
             burstUnloadDrops.incrementAndGet();
         }
+    }
+
+    /**
+     * Copies an uncaptured chunk asynchronously right before it unloads from {@code ClientLevel} so fast Elytra /
+     * Creative flights never drop visited villages, structures, or terrain before {@link #drainOnClientTick} reaches them.
+     */
+    public void captureIfPendingBeforeUnloadAsync(ClientLevel level, LevelChunk chunk) {
+        if (closed.get() || level == null || chunk == null) {
+            return;
+        }
+        ChunkPos pos = chunk.getPos();
+        int cx = pos.x;
+        int cz = pos.z;
+        long key = ChunkPos.asLong(cx, cz);
+        synchronized (this) {
+            if (!pendingUncaptured.remove(key)) {
+                return;
+            }
+            capturedChunks.addAndMoveToLast(key);
+            if (capturedChunks.size() > MAX_CAPTURED_CHUNKS) {
+                capturedChunks.removeFirstLong();
+            }
+        }
+        submitChunkCopy(level, cx, cz, chunk);
     }
 
     public synchronized void resetTracking() {
@@ -455,8 +484,8 @@ public final class LiveChunkSnapshotExtractor {
 
     /**
      * Strict precedence block classification: (1) Water fluid -> OPAQUE_WATER, (2) Full solid blocks, leaves, lava,
-     * snow, slabs/stairs, and substantial terrain blocks -> OPAQUE_TERRAIN, (3) Small non-full props (chests,
-     * trapdoors, fences, walls, flower pots, panes, signs, etc.) -> IGNORED_NON_SOLID so they never bloat into 1x1 cubes.
+     * snow, slabs/stairs, and substantial terrain/structure blocks -> OPAQUE_TERRAIN, (3) Flowers, grass, ferns, crops,
+     * bushes, petals, saplings -> OPAQUE_FLORA (light-transmitting low-profile foliage), (4) Tiny non-full props -> IGNORED_NON_SOLID.
      */
     public static BlockCategory classifyBlock(BlockState state) {
         if (state.isAir()) {
@@ -493,6 +522,27 @@ public final class LiveChunkSnapshotExtractor {
                 || state.is(Blocks.FLOWERING_AZALEA)
                 || state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) {
             return BlockCategory.OPAQUE_TERRAIN;
+        }
+        if (state.is(BlockTags.FLOWERS)
+                || state.is(BlockTags.SMALL_FLOWERS)
+                || state.is(BlockTags.TALL_FLOWERS)
+                || state.is(BlockTags.CROPS)
+                || state.is(BlockTags.SAPLINGS)
+                || state.is(Blocks.SHORT_GRASS)
+                || state.is(Blocks.TALL_GRASS)
+                || state.is(Blocks.FERN)
+                || state.is(Blocks.LARGE_FERN)
+                || state.is(Blocks.DEAD_BUSH)
+                || state.is(Blocks.PINK_PETALS)
+                || state.is(Blocks.SWEET_BERRY_BUSH)
+                || state.is(Blocks.SUGAR_CANE)
+                || state.is(Blocks.BAMBOO)
+                || state.is(Blocks.LILY_PAD)
+                || state.is(Blocks.MOSS_CARPET)
+                || state.is(Blocks.RED_MUSHROOM)
+                || state.is(Blocks.BROWN_MUSHROOM)
+                || state.getBlock() instanceof BushBlock) {
+            return BlockCategory.OPAQUE_FLORA;
         }
         return BlockCategory.IGNORED_NON_SOLID;
     }
@@ -665,8 +715,9 @@ public final class LiveChunkSnapshotExtractor {
 
                         int bioId = quartBiomeIds[qyzBase | (lx >> 2)];
                         boolean isWater = (cat == BlockCategory.OPAQUE_WATER);
+                        boolean isFlora = (cat == BlockCategory.OPAQUE_FLORA);
                         boolean skyExposed = skyOpen[colIdx];
-                        if (!isWater) {
+                        if (!isWater && !isFlora) {
                             skyOpen[colIdx] = false;
                             if (solidGroundTopY[colIdx] == Integer.MIN_VALUE && !canopyHints[blkId]) {
                                 solidGroundTopY[colIdx] = worldY;
@@ -679,7 +730,7 @@ public final class LiveChunkSnapshotExtractor {
                             skyLight = rawSky;
                         } else if (skyExposed) {
                             skyLight = 15;
-                        } else if (hasAdjacentNonSolid(src, aboveSec, belowSec, lx, ly, lz)) {
+                        } else if (isFlora || hasAdjacentNonSolid(src, aboveSec, belowSec, lx, ly, lz)) {
                             skyLight = 13;
                         } else {
                             skyLight = 4;
@@ -689,7 +740,7 @@ public final class LiveChunkSnapshotExtractor {
                                 : src.topBlockLight(lx, ly, lz);
 
                         sectionVoxels[yzOff | lx] = VoxelSection.pack(
-                                blkId, bioId, skyLight, blockLight, isWater, skyExposed, surfaceHints[blkId]);
+                                blkId, bioId, skyLight, blockLight, isWater, skyExposed, isFlora || surfaceHints[blkId]);
                         anyNonAir = true;
                     }
                 }
@@ -705,26 +756,30 @@ public final class LiveChunkSnapshotExtractor {
                 chunkX, chunkZ, minSectionY, sectionCount, blockPalette, biomePalette, finalSections);
     }
 
+    private static boolean isLightTransmitting(BlockCategory cat) {
+        return cat == BlockCategory.IGNORED_NON_SOLID || cat == BlockCategory.OPAQUE_FLORA;
+    }
+
     private static boolean hasAdjacentNonSolid(
             SectionSource src, SectionSource aboveSec, SectionSource belowSec, int lx, int ly, int lz) {
         if (ly < 15) {
-            if (src.classify(lx, ly + 1, lz) == BlockCategory.IGNORED_NON_SOLID) {
+            if (isLightTransmitting(src.classify(lx, ly + 1, lz))) {
                 return true;
             }
-        } else if (aboveSec == null || aboveSec.classify(lx, 0, lz) == BlockCategory.IGNORED_NON_SOLID) {
+        } else if (aboveSec == null || isLightTransmitting(aboveSec.classify(lx, 0, lz))) {
             return true;
         }
         if (ly > 0) {
-            if (src.classify(lx, ly - 1, lz) == BlockCategory.IGNORED_NON_SOLID) {
+            if (isLightTransmitting(src.classify(lx, ly - 1, lz))) {
                 return true;
             }
-        } else if (belowSec == null || belowSec.classify(lx, 15, lz) == BlockCategory.IGNORED_NON_SOLID) {
+        } else if (belowSec == null || isLightTransmitting(belowSec.classify(lx, 15, lz))) {
             return true;
         }
-        return (lx > 0 && src.classify(lx - 1, ly, lz) == BlockCategory.IGNORED_NON_SOLID)
-                || (lx < 15 && src.classify(lx + 1, ly, lz) == BlockCategory.IGNORED_NON_SOLID)
-                || (lz > 0 && src.classify(lx, ly, lz - 1) == BlockCategory.IGNORED_NON_SOLID)
-                || (lz < 15 && src.classify(lx, ly, lz + 1) == BlockCategory.IGNORED_NON_SOLID);
+        return (lx > 0 && isLightTransmitting(src.classify(lx - 1, ly, lz)))
+                || (lx < 15 && isLightTransmitting(src.classify(lx + 1, ly, lz)))
+                || (lz > 0 && isLightTransmitting(src.classify(lx, ly, lz - 1)))
+                || (lz < 15 && isLightTransmitting(src.classify(lx, ly, lz + 1)));
     }
 
     private static boolean shouldSealCaveAir(

@@ -155,8 +155,8 @@ public final class OverworldLodSession implements AutoCloseable {
                 this.startupRadiusChunks = Math.min(this.cfgLodRenderDistanceChunks, StartupLodPrewarmer.DEFAULT_BASE_RADIUS_CHUNKS);
             }
 
-            // 16-byte quads + zero per-tile IBO: 8x2 MB slots (~16 MB off-heap) for zero worker staging stalls!
-            createdStagingPool = new DirectStagingPool(8, 2 * 1024 * 1024, 4 * 1024);
+            // 16-byte quads + zero per-tile IBO: 8x4 MB slots (~32 MB off-heap = 262k quads/tile, zero stride-1 forest overflows!)
+            createdStagingPool = new DirectStagingPool(8, 4 * 1024 * 1024, 4 * 1024);
             this.workerPool = createdWorkerPool;
             this.regionStore = createdRegionStore;
             this.stagingPool = createdStagingPool;
@@ -387,9 +387,14 @@ public final class OverworldLodSession implements AutoCloseable {
     public void onChunkUnloaded(ClientLevel level, LevelChunk unloadingChunk, int cx, int cz) {
         if (!closed) {
             boolean wasDirty = debouncer.onChunkUnloaded(cx, cz, null);
-            if (wasDirty && level != null && unloadingChunk != null && isCaptureActive() && !purging.get()) {
-                // Capture dirty edits synchronously right before the chunk leaves ClientLevel
-                extractor.captureChunkNowSync(level, unloadingChunk);
+            if (level != null && unloadingChunk != null && isCaptureActive() && !purging.get()) {
+                if (wasDirty) {
+                    // Capture dirty edits synchronously right before the chunk leaves ClientLevel
+                    extractor.captureChunkNowSync(level, unloadingChunk);
+                } else {
+                    // Async-copy any uncaptured visited chunk before unload so fast flight never drops structures or terrain!
+                    extractor.captureIfPendingBeforeUnloadAsync(level, unloadingChunk);
+                }
             }
             extractor.onChunkUnloaded(cx, cz);
         }

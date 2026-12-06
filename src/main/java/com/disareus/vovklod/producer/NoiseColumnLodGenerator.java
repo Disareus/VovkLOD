@@ -38,17 +38,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * interpolates smooth terrain slopes and floating islands across all missing chunks in the tile.
  */
 public final class NoiseColumnLodGenerator {
-    private static final String[] BADLANDS_BANDS = {
-            "minecraft:terracotta",
-            "minecraft:orange_terracotta",
-            "minecraft:yellow_terracotta",
-            "minecraft:red_terracotta",
-            "minecraft:white_terracotta",
-            "minecraft:brown_terracotta"
-    };
-
     private static final int SKY_ISLAND_CHECK_ABOVE_SEA = 36;
     private static final int SKY_ISLAND_PROBE_DROP = 40;
+    private static final int MAX_EXPOSED_CLIFF_EVAL_DEPTH = 48;
     private static final ThreadLocal<SynthScratch> SYNTH_SCRATCH = ThreadLocal.withInitial(SynthScratch::new);
 
     private static final class SynthScratch {
@@ -58,11 +50,13 @@ public final class NoiseColumnLodGenerator {
         final int[] colCanopyTopY = new int[256];
         final TreeCanopyStyle[] colCanopyStyle = new TreeCanopyStyle[256];
         final String[] colBiomeKey = new String[256];
+        final Biome[] colBiomeObj = new Biome[256];
         final int[] colBiomeId = new int[256];
         final List<ProceduralTree> chunkTrees = new ArrayList<>(16);
         final int[] sectionScratch = new int[VoxelSection.VOLUME];
         final Object2IntOpenHashMap<String> blockIdCache = new Object2IntOpenHashMap<>(64);
         final Object2IntOpenHashMap<String> biomeIdCache = new Object2IntOpenHashMap<>(32);
+        final RealSurfaceRuleEvaluator.EvalContext surfaceEvalCtx = new RealSurfaceRuleEvaluator.EvalContext();
         boolean sectionDirty;
 
         SynthScratch() {
@@ -118,7 +112,11 @@ public final class NoiseColumnLodGenerator {
     /**
      * Terrain column summary sampled at a single tile-grid anchor point.
      */
-    public record AnchorSample(int groundY, int islandBottomY, int islandTopY, String biomeKey) {
+    public record AnchorSample(int groundY, int islandBottomY, int islandTopY, String biomeKey, Biome biomeObj) {
+        public AnchorSample(int groundY, int islandBottomY, int islandTopY, String biomeKey) {
+            this(groundY, islandBottomY, islandTopY, biomeKey, null);
+        }
+
         public boolean isVoid() {
             return groundY == Integer.MIN_VALUE && islandBottomY == Integer.MIN_VALUE;
         }
@@ -140,6 +138,10 @@ public final class NoiseColumnLodGenerator {
     private static final int BF_MUSHROOM = 1 << 9;
     private static final int BF_WARM_HIGH = 1 << 10;
     private static final int BF_STONY = 1 << 11;
+    private static final int BF_WOODED_BADLANDS = 1 << 12;
+    private static final int BF_VOLCANIC_BLACKSTONE = 1 << 13;
+    private static final int BF_WHITE_CLIFF = 1 << 14;
+    private static final int BF_GRAVELLY = 1 << 15;
 
     private record BiomeSynthProfile(
             int flags,
@@ -175,8 +177,23 @@ public final class NoiseColumnLodGenerator {
         if (key.contains("frozen_ocean") || key.contains("frozen_river") || key.contains("deep_frozen_ocean")) {
             flags |= BF_FROZEN_WATER;
         }
-        if (key.contains("badlands") || key.contains("mesa") || key.contains("canyon")) {
+        if (key.contains("badlands") || key.contains("mesa") || key.contains("canyon")
+                || key.contains("bryce") || key.contains("painted")) {
             flags |= BF_BADLANDS;
+            if (key.contains("wooded_badlands")) {
+                flags |= BF_WOODED_BADLANDS;
+            }
+        }
+        if (key.contains("volcanic") || key.contains("basalt") || key.contains("caldera")
+                || key.contains("blackstone") || key.contains("obsidian") || key.contains("ash")
+                || key.contains("magma") || key.contains("scorched")) {
+            flags |= BF_VOLCANIC_BLACKSTONE;
+        }
+        if (key.contains("white_cliff") || key.contains("calcite") || key.contains("chalk") || key.contains("marble")) {
+            flags |= BF_WHITE_CLIFF;
+        }
+        if (key.contains("gravelly")) {
+            flags |= BF_GRAVELLY;
         }
         if (key.contains("ice_spikes")) {
             flags |= BF_ICE_SPIKES;
@@ -214,7 +231,11 @@ public final class NoiseColumnLodGenerator {
         SurfaceBlocks underwaterShallow = new SurfaceBlocks("minecraft:sand", "minecraft:sandstone", waterTop);
         SurfaceBlocks underwaterDeep = new SurfaceBlocks("minecraft:gravel", "minecraft:stone", waterTop);
         SurfaceBlocks steepCliff;
-        if ((flags & BF_GLACIAL_CLIFF) != 0) {
+        if ((flags & BF_VOLCANIC_BLACKSTONE) != 0) {
+            steepCliff = new SurfaceBlocks("minecraft:blackstone", "minecraft:basalt", waterTop);
+        } else if ((flags & BF_WHITE_CLIFF) != 0) {
+            steepCliff = new SurfaceBlocks("minecraft:calcite", "minecraft:diorite", waterTop);
+        } else if ((flags & BF_GLACIAL_CLIFF) != 0) {
             steepCliff = new SurfaceBlocks("minecraft:packed_ice", "minecraft:packed_ice", waterTop);
         } else if ((flags & BF_DESERT_OR_BEACH) != 0) {
             steepCliff = new SurfaceBlocks("minecraft:sandstone", "minecraft:sandstone", waterTop);
@@ -222,7 +243,11 @@ public final class NoiseColumnLodGenerator {
             steepCliff = new SurfaceBlocks("minecraft:stone", "minecraft:stone", waterTop);
         }
         SurfaceBlocks flatDefault;
-        if ((flags & BF_ICE_SPIKES) != 0) {
+        if ((flags & BF_VOLCANIC_BLACKSTONE) != 0) {
+            flatDefault = new SurfaceBlocks("minecraft:basalt", "minecraft:blackstone", waterTop);
+        } else if ((flags & BF_WHITE_CLIFF) != 0) {
+            flatDefault = new SurfaceBlocks("minecraft:calcite", "minecraft:diorite", waterTop);
+        } else if ((flags & BF_ICE_SPIKES) != 0) {
             flatDefault = new SurfaceBlocks("minecraft:snow_block", "minecraft:packed_ice", waterTop);
         } else if ((flags & BF_PEAKS_OR_JAGGED) != 0) {
             flatDefault = new SurfaceBlocks("minecraft:snow_block", "minecraft:stone", waterTop);
@@ -230,6 +255,8 @@ public final class NoiseColumnLodGenerator {
             flatDefault = new SurfaceBlocks("minecraft:snow_block", "minecraft:dirt", waterTop);
         } else if ((flags & BF_DESERT_OR_BEACH) != 0) {
             flatDefault = new SurfaceBlocks("minecraft:sand", "minecraft:sandstone", waterTop);
+        } else if ((flags & BF_GRAVELLY) != 0) {
+            flatDefault = new SurfaceBlocks("minecraft:gravel", "minecraft:stone", waterTop);
         } else if ((flags & BF_PODZOL) != 0) {
             flatDefault = new SurfaceBlocks("minecraft:podzol", "minecraft:dirt", waterTop);
         } else if ((flags & BF_MUSHROOM) != 0) {
@@ -244,6 +271,9 @@ public final class NoiseColumnLodGenerator {
     }
 
     private static TreeCanopyStyle computeTreeCanopyStyle(String key) {
+        if (key.contains("wooded_badlands")) {
+            return new TreeCanopyStyle("minecraft:oak_leaves", "minecraft:oak_log", 0.34f, 5, 7, 2, false, false, 140);
+        }
         if (key.contains("ocean") || key.contains("river") || key.contains("beach") || key.contains("desert")
                 || key.contains("badlands") || key.contains("mesa") || key.contains("canyon")
                 || key.contains("plains") || key.contains("meadow") || key.contains("mushroom")
@@ -287,6 +317,87 @@ public final class NoiseColumnLodGenerator {
         return null;
     }
 
+    private static final String[] FLOWER_FOREST_PALETTE = {
+            "minecraft:poppy", "minecraft:dandelion", "minecraft:allium", "minecraft:azure_bluet",
+            "minecraft:red_tulip", "minecraft:orange_tulip", "minecraft:white_tulip", "minecraft:pink_tulip",
+            "minecraft:oxeye_daisy", "minecraft:cornflower", "minecraft:lily_of_the_valley"
+    };
+    private static final String[] MEADOW_FLOWER_PALETTE = {
+            "minecraft:dandelion", "minecraft:cornflower", "minecraft:allium", "minecraft:azure_bluet",
+            "minecraft:oxeye_daisy", "minecraft:poppy", "minecraft:short_grass", "minecraft:tall_grass"
+    };
+    private static final String[] PLAINS_FLORA_PALETTE = {
+            "minecraft:short_grass", "minecraft:short_grass", "minecraft:short_grass", "minecraft:tall_grass",
+            "minecraft:dandelion", "minecraft:poppy", "minecraft:oxeye_daisy", "minecraft:cornflower"
+    };
+
+    /**
+     * Deterministically selects biome-appropriate grass/flower flora for procedural Turbo terrain at {@code (wx, wz)},
+     * or {@code null} if this column remains open grass.
+     */
+    static String pickProceduralGroundFlora(String biomeKey, int wx, int wz, int worldY, int seaLevel) {
+        if (biomeKey == null || worldY < seaLevel || worldY > 142) {
+            return null;
+        }
+        String k = biomeKey.toLowerCase(Locale.ROOT);
+        if (k.contains("ocean") || k.contains("river") || k.contains("beach") || k.contains("desert")
+                || k.contains("badlands") || k.contains("mesa") || k.contains("canyon") || k.contains("stony")
+                || k.contains("peaks") || k.contains("jagged") || k.contains("snow") || k.contains("frozen")
+                || k.contains("ice") || k.contains("glacier") || k.contains("volcanic") || k.contains("basalt")
+                || k.contains("blackstone") || k.contains("mushroom")) {
+            return null;
+        }
+        int h = hash2d(wx * 3 + 17, wz * 3 - 29);
+        int roll = h & 0xFF;
+        // Patch-level coherence (4x4 cell) creates natural flower clusters and grass meadows instead of random static!
+        int patchHash = hash2d((wx >> 2) + 71, (wz >> 2) - 43);
+        int patchRoll = patchHash & 0xFF;
+
+        if (k.contains("flower_forest") || k.contains("blooming") || k.contains("lavender")) {
+            if (roll < 72) {
+                return FLOWER_FOREST_PALETTE[((patchHash >>> 8) + ((h >>> 12) & 1)) % FLOWER_FOREST_PALETTE.length];
+            }
+            return (roll < 120) ? "minecraft:short_grass" : null;
+        }
+        if (k.contains("cherry") || k.contains("sakura") || k.contains("blossom")) {
+            if (roll < 84) {
+                return "minecraft:pink_petals";
+            }
+            return (roll < 118) ? "minecraft:short_grass" : null;
+        }
+        if (k.contains("meadow")) {
+            if (patchRoll < 150 && roll < 68) {
+                return MEADOW_FLOWER_PALETTE[(patchHash >>> 8) % MEADOW_FLOWER_PALETTE.length];
+            }
+            return (roll < 112) ? "minecraft:short_grass" : null;
+        }
+        if (k.contains("sunflower")) {
+            if (patchRoll < 120 && roll < 52) {
+                return "minecraft:sunflower";
+            }
+            return (roll < 110) ? "minecraft:short_grass" : null;
+        }
+        if (k.contains("plains")) {
+            if (patchRoll < 130 && roll < 54) {
+                return PLAINS_FLORA_PALETTE[((patchHash >>> 8) + ((h >>> 10) & 3)) % PLAINS_FLORA_PALETTE.length];
+            }
+            return null;
+        }
+        if (k.contains("savanna") || k.contains("steppe")) {
+            return (roll < 64) ? ((roll < 24) ? "minecraft:tall_grass" : "minecraft:short_grass") : null;
+        }
+        if (k.contains("taiga") || k.contains("spruce") || k.contains("pine") || k.contains("redwood")) {
+            return (roll < 42) ? "minecraft:fern" : null;
+        }
+        if (k.contains("swamp") || k.contains("marsh") || k.contains("jungle") || k.contains("forest") || k.contains("birch")) {
+            if (k.contains("swamp") && roll < 18) {
+                return "minecraft:blue_orchid";
+            }
+            return (roll < 44) ? ((roll < 12) ? "minecraft:fern" : "minecraft:short_grass") : null;
+        }
+        return null;
+    }
+
     private NoiseColumnLodGenerator() {
     }
 
@@ -308,8 +419,23 @@ public final class NoiseColumnLodGenerator {
         }
         int flags = prof.flags();
         if ((flags & BF_BADLANDS) != 0) {
-            String band = BADLANDS_BANDS[Math.floorMod(worldY, BADLANDS_BANDS.length)];
-            return new SurfaceBlocks(slopePerBlock >= 1.25f ? band : "minecraft:red_sand", band, prof.waterTopBlock());
+            String band = RealSurfaceRuleEvaluator.fallbackClayBand(worldY);
+            String subBand = RealSurfaceRuleEvaluator.fallbackClayBand(worldY - 1);
+            if ((flags & BF_WOODED_BADLANDS) != 0 && worldY >= seaLevel + 34 && slopePerBlock < 1.15f) {
+                return new SurfaceBlocks("minecraft:coarse_dirt", subBand, prof.waterTopBlock());
+            }
+            // In vanilla Badlands, red_sand only sits on low valley floors (Y <= seaLevel + 11 == 74);
+            // plateaus, ceramic hills, and cliffs are layered terracotta bands!
+            if (worldY <= seaLevel + 11 && slopePerBlock < 1.15f) {
+                return new SurfaceBlocks("minecraft:red_sand", subBand, prof.waterTopBlock());
+            }
+            return new SurfaceBlocks(band, subBand, prof.waterTopBlock());
+        }
+        if ((flags & BF_VOLCANIC_BLACKSTONE) != 0) {
+            int stratum = Math.floorMod(worldY, 9);
+            String top = (slopePerBlock >= 1.10f || stratum < 4) ? "minecraft:blackstone"
+                    : (stratum < 7 ? "minecraft:basalt" : "minecraft:deepslate");
+            return new SurfaceBlocks(top, "minecraft:blackstone", prof.waterTopBlock());
         }
         if ((flags & BF_ICE_SPIKES) != 0) {
             return prof.flatDefaultSurface();
@@ -321,7 +447,8 @@ public final class NoiseColumnLodGenerator {
             }
             return prof.steepCliffSurface();
         }
-        if ((flags & (BF_PEAKS_OR_JAGGED | BF_SNOWY | BF_DESERT_OR_BEACH | BF_PODZOL | BF_MUSHROOM)) != 0) {
+        if ((flags & (BF_PEAKS_OR_JAGGED | BF_SNOWY | BF_DESERT_OR_BEACH | BF_WHITE_CLIFF
+                | BF_GRAVELLY | BF_PODZOL | BF_MUSHROOM)) != 0) {
             return prof.flatDefaultSurface();
         }
         if (worldY >= 138 && slopePerBlock <= 0.85f && (flags & BF_WARM_HIGH) == 0) {
@@ -331,6 +458,35 @@ public final class NoiseColumnLodGenerator {
             return new SurfaceBlocks("minecraft:stone", "minecraft:stone", prof.waterTopBlock());
         }
         return prof.flatDefaultSurface();
+    }
+
+    /**
+     * Fallback exposed-cliff strata classifier used when real {@link RealSurfaceRuleEvaluator} is unavailable:
+     * keeps Badlands terracotta bands, volcanic blackstone/basalt cliffs, desert sandstone, and calcite veins intact
+     * down exposed cliff walls instead of reverting to plain gray stone below depth 3.
+     */
+    private static String classifyCliffStratumFallback(String biomeKey, int wy, int seaLevel, float slopePerBlock) {
+        int flags = profileForBiome(biomeKey).flags();
+        if ((flags & BF_BADLANDS) != 0) {
+            return RealSurfaceRuleEvaluator.fallbackClayBand(wy);
+        }
+        if ((flags & BF_VOLCANIC_BLACKSTONE) != 0) {
+            int m = Math.floorMod(wy, 7);
+            return (m < 4) ? "minecraft:blackstone" : (m < 6 ? "minecraft:basalt" : "minecraft:deepslate");
+        }
+        if ((flags & BF_WHITE_CLIFF) != 0) {
+            return (Math.floorMod(wy, 5) == 0) ? "minecraft:diorite" : "minecraft:calcite";
+        }
+        if ((flags & BF_GLACIAL_CLIFF) != 0 && wy >= seaLevel) {
+            return "minecraft:packed_ice";
+        }
+        if ((flags & BF_DESERT_OR_BEACH) != 0 && wy >= seaLevel - 4) {
+            return "minecraft:sandstone";
+        }
+        if ((flags & BF_CALCITE_CLIFF) != 0 && slopePerBlock >= 1.25f && wy >= 112 && Math.floorMod(wy, 7) < 2) {
+            return "minecraft:calcite";
+        }
+        return (wy < 0) ? "minecraft:deepslate" : "minecraft:stone";
     }
 
     /**
@@ -375,6 +531,28 @@ public final class NoiseColumnLodGenerator {
             }
         }
         return maxDiff / (float) Math.max(1, fillStep);
+    }
+
+    private static int computeMinNeighborGroundY(
+            int[] colGroundY, int colsAxis, int cxIdx, int czIdx, int defaultY) {
+        int minN = defaultY;
+        if (cxIdx > 0) {
+            int n = colGroundY[czIdx * colsAxis + (cxIdx - 1)];
+            if (n != Integer.MIN_VALUE && n < minN) minN = n;
+        }
+        if (cxIdx + 1 < colsAxis) {
+            int n = colGroundY[czIdx * colsAxis + (cxIdx + 1)];
+            if (n != Integer.MIN_VALUE && n < minN) minN = n;
+        }
+        if (czIdx > 0) {
+            int n = colGroundY[(czIdx - 1) * colsAxis + cxIdx];
+            if (n != Integer.MIN_VALUE && n < minN) minN = n;
+        }
+        if (czIdx + 1 < colsAxis) {
+            int n = colGroundY[(czIdx + 1) * colsAxis + cxIdx];
+            if (n != Integer.MIN_VALUE && n < minN) minN = n;
+        }
+        return minN;
     }
 
     /**
@@ -451,9 +629,12 @@ public final class NoiseColumnLodGenerator {
 
         AnchorSample[] anchors = sampleTileAnchorGrid(
                 generator, randomState, heightAccessor, tileX, tileZ, aStep, fastFarMode, sharedAnchors);
+        RealSurfaceRuleEvaluator surfaceEval =
+                RealSurfaceRuleEvaluator.forGenerator(generator, randomState, heightAccessor);
 
         return synthesizeTileFromAnchors(
-                tileX, tileZ, minSectionY, sectionCount, minY, maxY, seaLevel, aStep, fStep, anchors, chunkMissingMask);
+                tileX, tileZ, minSectionY, sectionCount, minY, maxY, seaLevel, aStep, fStep,
+                anchors, chunkMissingMask, surfaceEval);
     }
 
     /**
@@ -480,8 +661,10 @@ public final class NoiseColumnLodGenerator {
 
         AnchorSample[] anchors = sampleTileAnchorGrid(
                 generator, randomState, heightAccessor, tileX, tileZ, aStep, fastFarMode, sharedAnchors);
+        RealSurfaceRuleEvaluator surfaceEval =
+                RealSurfaceRuleEvaluator.forGenerator(generator, randomState, heightAccessor);
         return synthesizeCoarseVolumeFromAnchors(
-                tileX, tileZ, minY, maxY, seaLevel, stride, aStep, anchors, outBlockPalette, outBiomePalette);
+                tileX, tileZ, minY, maxY, seaLevel, stride, aStep, anchors, outBlockPalette, outBiomePalette, surfaceEval);
     }
 
     /**
@@ -499,6 +682,22 @@ public final class NoiseColumnLodGenerator {
             AnchorSample[] anchors,
             CanonicalPalette blockPalette,
             CanonicalPalette biomePalette) {
+        return synthesizeCoarseVolumeFromAnchors(
+                tileX, tileZ, minY, maxY, seaLevel, stride, anchorStep, anchors, blockPalette, biomePalette, null);
+    }
+
+    private static VoxelMipDownsampler.VolumeWithWaterDrops synthesizeCoarseVolumeFromAnchors(
+            int tileX,
+            int tileZ,
+            int minY,
+            int maxY,
+            int seaLevel,
+            int stride,
+            int anchorStep,
+            AnchorSample[] anchors,
+            CanonicalPalette blockPalette,
+            CanonicalPalette biomePalette,
+            RealSurfaceRuleEvaluator surfaceEval) {
         int s = (stride == 1 || stride == 2 || stride == 4 || stride == 8 || stride == 16) ? stride : 4;
         int tileBlocks = VoxelGreedyMesher.TILE_BLOCK_SIDE;
         int sizeXZ = tileBlocks / s;
@@ -523,6 +722,7 @@ public final class NoiseColumnLodGenerator {
         int[] colCanopyTopY = new int[xzCount];
         TreeCanopyStyle[] colCanopyStyle = new TreeCanopyStyle[xzCount];
         String[] colBiomeKey = new String[xzCount];
+        Biome[] colBiomeObj = new Biome[xzCount];
         int[] colBiomeId = new int[xzCount];
 
         int baseWx = tileX * tileBlocks;
@@ -552,11 +752,13 @@ public final class NoiseColumnLodGenerator {
                 int colIdx = zOff + gx;
                 int nearestAx = (fx >= 0.5f) ? ax + 1 : ax;
                 int nearestAz = (fz >= 0.5f) ? az + 1 : az;
-                String bKey = anchors[nearestAz * gridSide + nearestAx].biomeKey();
+                AnchorSample nearestAnchor = anchors[nearestAz * gridSide + nearestAx];
+                String bKey = nearestAnchor.biomeKey();
                 if (bKey == null) {
                     bKey = "minecraft:plains";
                 }
                 colBiomeKey[colIdx] = bKey;
+                colBiomeObj[colIdx] = nearestAnchor.biomeObj();
                 colBiomeId[colIdx] = cachedRegister(biomePalette, biomeCache, bKey);
                 colCanopyTopY[colIdx] = Integer.MIN_VALUE;
                 colCanopyStyle[colIdx] = null;
@@ -629,39 +831,74 @@ public final class NoiseColumnLodGenerator {
         int seaTopCellY = Math.floorDiv((seaLevel - 1) - volMinWorldY, s);
         int seaTopDrop = Math.max(0, Math.min(s - 1, (volMinWorldY + (seaTopCellY + 1) * s - 1) - (seaLevel - 1)));
 
+        RealSurfaceRuleEvaluator.EvalContext evalCtx = scratch.surfaceEvalCtx;
         for (int gz = 0; gz < sizeXZ; gz++) {
             int zOff = gz * sizeXZ;
+            int colWz = baseWz + gz * s + halfS;
             for (int gx = 0; gx < sizeXZ; gx++) {
                 int colIdx = zOff + gx;
                 int gY = colGroundY[colIdx];
                 String bKey = colBiomeKey[colIdx];
+                Biome bObj = colBiomeObj[colIdx];
                 int bId = colBiomeId[colIdx];
                 int iBot = colIslandBot[colIdx];
                 int iTop = colIslandTop[colIdx];
                 boolean hasIsland = iBot != Integer.MIN_VALUE;
 
                 if (gY != Integer.MIN_VALUE) {
+                    int colWx = baseWx + gx * s + halfS;
                     boolean underwater = gY < seaLevel - 1;
                     float slope = computeColumnSlopePerBlock(colGroundY, sizeXZ, gx, gz, s);
-                    SurfaceBlocks sb = classifySurface(bKey, gY, seaLevel, underwater, slope);
-                    int topBlkId = cachedRegister(blockPalette, blockCache, sb.topBlock());
-                    int subBlkId = cachedRegister(blockPalette, blockCache, sb.subBlock());
+                    int minNeighborY = computeMinNeighborGroundY(colGroundY, sizeXZ, gx, gz, gY);
+                    int exposedFloorY = Math.max(minY, Math.max(gY - MAX_EXPOSED_CLIFF_EVAL_DEPTH, Math.min(gY - 3, minNeighborY)));
 
                     int topCellY = clampInt(Math.floorDiv(gY - volMinWorldY, s), 0, sizeY - 1);
-                    for (int cy = 0; cy <= topCellY; cy++) {
-                        int cellTopWorldY = volMinWorldY + (cy + 1) * s - 1;
-                        int packed;
-                        if (cy == topCellY) {
-                            boolean skyExposed = !underwater && !hasIsland;
-                            int skyLight = underwater ? 11 : (hasIsland ? 13 : 15);
-                            packed = VoxelSection.pack(topBlkId, bId, skyLight, 0, false, skyExposed, true);
-                        } else if (cy == topCellY - 1) {
-                            packed = VoxelSection.pack(subBlkId, bId, underwater ? 11 : 13, 0, false, false, false);
-                        } else {
-                            int blk = (cellTopWorldY < 0) ? deepslateId : stoneId;
-                            packed = VoxelSection.pack(blk, bId, 13, 0, false, false, false);
+                    if (surfaceEval != null) {
+                        surfaceEval.beginColumn(
+                                evalCtx, colWx, colWz, gY, minNeighborY, seaLevel, underwater, slope >= 1.0f, bKey, bObj);
+                        for (int cy = 0; cy <= topCellY; cy++) {
+                            int cellTopWorldY = Math.min(gY, volMinWorldY + (cy + 1) * s - 1);
+                            int packed;
+                            if (cy == topCellY) {
+                                int topBlkId = cachedRegister(blockPalette, blockCache,
+                                        surfaceEval.evaluateAt(evalCtx, gY, 1, 64));
+                                boolean skyExposed = !underwater && !hasIsland;
+                                int skyLight = underwater ? 11 : (hasIsland ? 13 : 15);
+                                packed = VoxelSection.pack(topBlkId, bId, skyLight, 0, false, skyExposed, true);
+                            } else if (cellTopWorldY >= exposedFloorY) {
+                                int cliffBlkId = cachedRegister(blockPalette, blockCache,
+                                        surfaceEval.evaluateAt(evalCtx, cellTopWorldY, (gY - cellTopWorldY) + 1, 64));
+                                packed = VoxelSection.pack(cliffBlkId, bId, underwater ? 11 : 13, 0, false, false, false);
+                            } else {
+                                int blk = (cellTopWorldY < 0) ? deepslateId : stoneId;
+                                packed = VoxelSection.pack(blk, bId, 13, 0, false, false, false);
+                            }
+                            voxels[cy * xzCount + colIdx] = packed;
                         }
-                        voxels[cy * xzCount + colIdx] = packed;
+                    } else {
+                        SurfaceBlocks sb = classifySurface(bKey, gY, seaLevel, underwater, slope);
+                        int topBlkId = cachedRegister(blockPalette, blockCache, sb.topBlock());
+                        int subBlkId = cachedRegister(blockPalette, blockCache, sb.subBlock());
+
+                        for (int cy = 0; cy <= topCellY; cy++) {
+                            int cellTopWorldY = Math.min(gY, volMinWorldY + (cy + 1) * s - 1);
+                            int packed;
+                            if (cy == topCellY) {
+                                boolean skyExposed = !underwater && !hasIsland;
+                                int skyLight = underwater ? 11 : (hasIsland ? 13 : 15);
+                                packed = VoxelSection.pack(topBlkId, bId, skyLight, 0, false, skyExposed, true);
+                            } else if (cy == topCellY - 1) {
+                                packed = VoxelSection.pack(subBlkId, bId, underwater ? 11 : 13, 0, false, false, false);
+                            } else if (cellTopWorldY >= exposedFloorY) {
+                                int cliffBlkId = cachedRegister(blockPalette, blockCache,
+                                        classifyCliffStratumFallback(bKey, cellTopWorldY, seaLevel, slope));
+                                packed = VoxelSection.pack(cliffBlkId, bId, 13, 0, false, false, false);
+                            } else {
+                                int blk = (cellTopWorldY < 0) ? deepslateId : stoneId;
+                                packed = VoxelSection.pack(blk, bId, 13, 0, false, false, false);
+                            }
+                            voxels[cy * xzCount + colIdx] = packed;
+                        }
                     }
 
                     if (underwater && seaTopCellY >= topCellY && seaTopCellY >= 0 && seaTopCellY < sizeY) {
@@ -687,18 +924,44 @@ public final class NoiseColumnLodGenerator {
                         }
                     }
 
-                    // Canopy silhouette above ground on non-cliff slopes (guard against overwriting ground at sizeY - 1)
+                    // Natural multi-cell tree crowns (stride <= 2) or cohesive rolling woodland canopy (stride >= 4)
+                    // Avoids ugly isolated single-column rectangular sticks on coarse hills!
                     int cTop = colCanopyTopY[colIdx];
-                    if (cTop != Integer.MIN_VALUE && slope < 1.25f && !hasIsland && topCellY + 1 < sizeY) {
+                    if (cTop != Integer.MIN_VALUE && slope < 1.15f && !hasIsland && topCellY + 1 < sizeY) {
                         TreeCanopyStyle st = colCanopyStyle[colIdx];
                         int leafId = cachedRegister(blockPalette, blockCache, st.leafBlock());
+                        int logId = cachedRegister(blockPalette, blockCache, st.logBlock());
                         int snowId = st.snowyTop() ? cachedRegister(blockPalette, blockCache, "minecraft:snow_block") : leafId;
                         int cStart = topCellY + 1;
                         int cEnd = clampInt(Math.floorDiv(cTop - volMinWorldY, s), cStart, sizeY - 1);
-                        for (int cy = cStart; cy <= cEnd; cy++) {
-                            boolean top = (cy == cEnd);
-                            int blk = (top && st.snowyTop()) ? snowId : leafId;
-                            voxels[cy * xzCount + colIdx] = VoxelSection.pack(blk, bId, top ? 15 : 14, 0, false, top, true);
+                        if (s <= 2 && cEnd > cStart) {
+                            // Crisp 3D trunk + wide rounded crown at stride 1..2!
+                            voxels[cStart * xzCount + colIdx] = VoxelSection.pack(logId, bId, 13, 0, false, false, true);
+                            int crownStart = cStart + 1;
+                            for (int cy = crownStart; cy <= cEnd; cy++) {
+                                boolean top = (cy == cEnd);
+                                int blk = (top && st.snowyTop()) ? snowId : leafId;
+                                int packedLeaf = VoxelSection.pack(blk, bId, top ? 15 : 14, 0, false, top, true);
+                                int rad = top ? 0 : 1;
+                                for (int dz = -rad; dz <= rad; dz++) {
+                                    int nz = gz + dz;
+                                    if (nz < 0 || nz >= sizeXZ) continue;
+                                    for (int dx = -rad; dx <= rad; dx++) {
+                                        int nx = gx + dx;
+                                        if (nx < 0 || nx >= sizeXZ) continue;
+                                        if (Math.abs(dx) == 1 && Math.abs(dz) == 1 && (cy == cEnd - 1)) continue;
+                                        int nCellIdx = cy * xzCount + nz * sizeXZ + nx;
+                                        if (VoxelSection.isAir(voxels[nCellIdx])) {
+                                            voxels[nCellIdx] = packedLeaf;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            // Coarse stride >= 4: cap canopy height to 1 coarse voxel (4m) & form cohesive forest canopy blankets
+                            int clampedEnd = Math.min(cEnd, cStart);
+                            int blk = st.snowyTop() ? snowId : leafId;
+                            voxels[clampedEnd * xzCount + colIdx] = VoxelSection.pack(blk, bId, 15, 0, false, true, true);
                         }
                     }
                 }
@@ -894,12 +1157,12 @@ public final class NoiseColumnLodGenerator {
 
     private static AnchorSample midpointAnchor(AnchorSample a, AnchorSample b) {
         int g = (a.groundY() + b.groundY()) >> 1;
-        return new AnchorSample(g, Integer.MIN_VALUE, g, a.biomeKey());
+        return new AnchorSample(g, Integer.MIN_VALUE, g, a.biomeKey(), a.biomeObj());
     }
 
     private static AnchorSample quadMidpointAnchor(AnchorSample a, AnchorSample b, AnchorSample c, AnchorSample d) {
         int g = (a.groundY() + b.groundY() + c.groundY() + d.groundY() + 2) >> 2;
-        return new AnchorSample(g, Integer.MIN_VALUE, g, a.biomeKey());
+        return new AnchorSample(g, Integer.MIN_VALUE, g, a.biomeKey(), a.biomeObj());
     }
 
     private static AnchorSample sampleOrCacheAnchor(
@@ -967,6 +1230,24 @@ public final class NoiseColumnLodGenerator {
             int fillStep,
             AnchorSample[] anchors,
             boolean[] chunkMissingMask) {
+        return synthesizeTileFromAnchors(
+                tileX, tileZ, minSectionY, sectionCount, minY, maxY, seaLevel, anchorStep, fillStep,
+                anchors, chunkMissingMask, null);
+    }
+
+    private static VoxelChunkSnapshot[] synthesizeTileFromAnchors(
+            int tileX,
+            int tileZ,
+            int minSectionY,
+            int sectionCount,
+            int minY,
+            int maxY,
+            int seaLevel,
+            int anchorStep,
+            int fillStep,
+            AnchorSample[] anchors,
+            boolean[] chunkMissingMask,
+            RealSurfaceRuleEvaluator surfaceEval) {
         int side = VoxelGreedyMesher.TILE_CHUNK_SIDE;
         int tileBlocks = VoxelGreedyMesher.TILE_BLOCK_SIDE;
         int cellsPerTile = tileBlocks / anchorStep;
@@ -986,9 +1267,11 @@ public final class NoiseColumnLodGenerator {
         int[] colCanopyTopY = scratch.colCanopyTopY;
         TreeCanopyStyle[] colCanopyStyle = scratch.colCanopyStyle;
         String[] colBiomeKey = scratch.colBiomeKey;
+        Biome[] colBiomeObj = scratch.colBiomeObj;
         int[] colBiomeId = scratch.colBiomeId;
         List<ProceduralTree> chunkTrees = scratch.chunkTrees;
         int[] sectionScratch = scratch.sectionScratch;
+        RealSurfaceRuleEvaluator.EvalContext evalCtx = scratch.surfaceEvalCtx;
         if (scratch.sectionDirty) {
             Arrays.fill(sectionScratch, 0);
             scratch.sectionDirty = false;
@@ -1045,12 +1328,14 @@ public final class NoiseColumnLodGenerator {
                         int colIdx = czIdx * colsPerChunkAxis + cxIdx;
                         int nearestAx = (fx >= 0.5f) ? ax + 1 : ax;
                         int nearestAz = (fz >= 0.5f) ? az + 1 : az;
-                        String bKey = anchors[nearestAz * gridSide + nearestAx].biomeKey();
+                        AnchorSample nearestAnchor = anchors[nearestAz * gridSide + nearestAx];
+                        String bKey = nearestAnchor.biomeKey();
                         if (bKey == null) {
                             bKey = "minecraft:plains";
                         }
                         int bId = cachedRegister(biomePalette, biomeCache, bKey);
                         colBiomeKey[colIdx] = bKey;
+                        colBiomeObj[colIdx] = nearestAnchor.biomeObj();
                         colBiomeId[colIdx] = bId;
                         colCanopyTopY[colIdx] = Integer.MIN_VALUE;
                         colCanopyStyle[colIdx] = null;
@@ -1072,7 +1357,7 @@ public final class NoiseColumnLodGenerator {
                             if (gY > maxSolidY) {
                                 maxSolidY = gY;
                             }
-                            int colTop = Math.max(gY, seaLevel - 1);
+                            int colTop = Math.max(gY + (fillStep <= 2 ? 1 : 0), seaLevel - 1);
                             if (colTop > maxFillY) {
                                 maxFillY = colTop;
                             }
@@ -1180,6 +1465,15 @@ public final class NoiseColumnLodGenerator {
                 int uniformStone = VoxelSection.pack(stoneId, defaultBiomeId, 13, 0, false, false, false);
                 int uniformDeepslate = VoxelSection.pack(deepslateId, defaultBiomeId, 13, 0, false, false, false);
                 int uniformWater = VoxelSection.pack(waterId, defaultBiomeId, 13, 0, true, false, false);
+                boolean hasSpecialStrataBiome = false;
+                for (int ci = 0; ci < colsPerChunk; ci++) {
+                    int bFlags = profileForBiome(colBiomeKey[ci]).flags();
+                    if ((bFlags & (BF_BADLANDS | BF_VOLCANIC_BLACKSTONE | BF_WHITE_CLIFF | BF_DESERT_OR_BEACH)) != 0) {
+                        hasSpecialStrataBiome = true;
+                        break;
+                    }
+                }
+                int uniformUndergroundMargin = (surfaceEval != null || hasSpecialStrataBiome) ? 32 : 4;
 
                 VoxelSection[] sections = new VoxelSection[sectionCount];
                 for (int s = 0; s < sectionCount; s++) {
@@ -1190,7 +1484,8 @@ public final class NoiseColumnLodGenerator {
                         sections[s] = VoxelSection.EMPTY;
                         continue;
                     }
-                    if (!anyVoid && minSolidY != Integer.MAX_VALUE && secMaxY < minSolidY - 4) {
+                    if (!anyVoid && minSolidY != Integer.MAX_VALUE
+                            && (secMaxY < minSolidY - uniformUndergroundMargin || (secMaxY < minSolidY - 4 && secMaxY < 32))) {
                         sections[s] = VoxelSection.ofUniform(secMaxY < 0 ? uniformDeepslate : uniformStone);
                         continue;
                     }
@@ -1207,46 +1502,88 @@ public final class NoiseColumnLodGenerator {
 
                     for (int czIdx = 0; czIdx < colsPerChunkAxis; czIdx++) {
                         int lz0 = czIdx * fillStep;
+                        int colWz = chunkWorldZ + lz0 + halfStep;
                         for (int cxIdx = 0; cxIdx < colsPerChunkAxis; cxIdx++) {
                             int lx0 = cxIdx * fillStep;
+                            int colWx = chunkWorldX + lx0 + halfStep;
                             int colIdx = czIdx * colsPerChunkAxis + cxIdx;
                             int gY = colGroundY[colIdx];
                             int iBot = colIslandBot[colIdx];
                             int iTop = colIslandTop[colIdx];
                             boolean hasIsland = iBot != Integer.MIN_VALUE;
                             String bKey = colBiomeKey[colIdx];
+                            Biome bObj = colBiomeObj[colIdx];
                             int bId = colBiomeId[colIdx];
 
                             if (gY != Integer.MIN_VALUE) {
                                 boolean underwater = gY < seaLevel - 1;
-                                // 1. Solid ground column up to gY
+                                // 1. Solid ground column up to gY (evaluates real SurfaceRules down exposed cliff walls!)
                                 if (secMinY <= gY) {
                                     int yTop = Math.min(secMaxY, gY);
-                                    float slope = (yTop >= gY - 3)
+                                    int minNeighborY = computeMinNeighborGroundY(colGroundY, colsPerChunkAxis, cxIdx, czIdx, gY);
+                                    boolean onChunkEdge = (cxIdx == 0 || cxIdx == colsPerChunkAxis - 1
+                                            || czIdx == 0 || czIdx == colsPerChunkAxis - 1);
+                                    if (onChunkEdge && (surfaceEval != null || hasSpecialStrataBiome)) {
+                                        minNeighborY = Math.min(minNeighborY, gY - 32);
+                                    }
+                                    int exposedFloorY = Math.max(minY, Math.max(gY - MAX_EXPOSED_CLIFF_EVAL_DEPTH, Math.min(gY - 3, minNeighborY)));
+                                    boolean inExposedRange = yTop >= exposedFloorY;
+                                    float slope = inExposedRange
                                             ? computeColumnSlopePerBlock(colGroundY, colsPerChunkAxis, cxIdx, czIdx, fillStep)
                                             : 0.0f;
-                                    SurfaceBlocks sb = (yTop >= gY - 3)
-                                            ? classifySurface(bKey, gY, seaLevel, underwater, slope)
-                                            : null;
-                                    int topBlkId = (sb != null) ? cachedRegister(blockPalette, blockCache, sb.topBlock()) : stoneId;
-                                    int subBlkId = (sb != null) ? cachedRegister(blockPalette, blockCache, sb.subBlock()) : stoneId;
 
-                                    for (int wy = secMinY; wy <= yTop; wy++) {
-                                        int depth = gY - wy;
-                                        int packed;
-                                        if (depth == 0) {
-                                            boolean skyExposed = !underwater && !hasIsland;
-                                            int skyLight = underwater ? 11 : (hasIsland ? 13 : 15);
-                                            packed = VoxelSection.pack(topBlkId, bId, skyLight, 0, false, skyExposed, true);
-                                        } else if (depth <= 3) {
-                                            int skyLight = underwater ? 11 : 13;
-                                            packed = VoxelSection.pack(subBlkId, bId, skyLight, 0, false, false, false);
-                                        } else {
-                                            int blk = (wy < 0) ? deepslateId : stoneId;
-                                            packed = VoxelSection.pack(blk, bId, 13, 0, false, false, false);
+                                    if (surfaceEval != null && inExposedRange) {
+                                        surfaceEval.beginColumn(
+                                                evalCtx, colWx, colWz, gY, minNeighborY, seaLevel, underwater, slope >= 1.0f, bKey, bObj);
+                                        for (int wy = secMinY; wy <= yTop; wy++) {
+                                            int depth = gY - wy;
+                                            int packed;
+                                            if (wy >= exposedFloorY) {
+                                                String blkKey = surfaceEval.evaluateAt(evalCtx, wy, depth + 1, 64);
+                                                int blkId = cachedRegister(blockPalette, blockCache, blkKey);
+                                                if (depth == 0) {
+                                                    boolean skyExposed = !underwater && !hasIsland;
+                                                    int skyLight = underwater ? 11 : (hasIsland ? 13 : 15);
+                                                    packed = VoxelSection.pack(blkId, bId, skyLight, 0, false, skyExposed, true);
+                                                } else {
+                                                    int skyLight = underwater ? 11 : 13;
+                                                    packed = VoxelSection.pack(blkId, bId, skyLight, 0, false, false, false);
+                                                }
+                                            } else {
+                                                int blk = (wy < 0) ? deepslateId : stoneId;
+                                                packed = VoxelSection.pack(blk, bId, 13, 0, false, false, false);
+                                            }
+                                            fillColumnVoxel(arr, wy & 15, lx0, lz0, fillStep, packed);
+                                            anyWritten = true;
                                         }
-                                        fillColumnVoxel(arr, wy & 15, lx0, lz0, fillStep, packed);
-                                        anyWritten = true;
+                                    } else {
+                                        SurfaceBlocks sb = (yTop >= gY - 3)
+                                                ? classifySurface(bKey, gY, seaLevel, underwater, slope)
+                                                : null;
+                                        int topBlkId = (sb != null) ? cachedRegister(blockPalette, blockCache, sb.topBlock()) : stoneId;
+                                        int subBlkId = (sb != null) ? cachedRegister(blockPalette, blockCache, sb.subBlock()) : stoneId;
+
+                                        for (int wy = secMinY; wy <= yTop; wy++) {
+                                            int depth = gY - wy;
+                                            int packed;
+                                            if (depth == 0) {
+                                                boolean skyExposed = !underwater && !hasIsland;
+                                                int skyLight = underwater ? 11 : (hasIsland ? 13 : 15);
+                                                packed = VoxelSection.pack(topBlkId, bId, skyLight, 0, false, skyExposed, true);
+                                            } else if (depth <= 3) {
+                                                int skyLight = underwater ? 11 : 13;
+                                                packed = VoxelSection.pack(subBlkId, bId, skyLight, 0, false, false, false);
+                                            } else if (wy >= exposedFloorY) {
+                                                int blk = cachedRegister(blockPalette, blockCache,
+                                                        classifyCliffStratumFallback(bKey, wy, seaLevel, slope));
+                                                packed = VoxelSection.pack(blk, bId, 13, 0, false, false, false);
+                                            } else {
+                                                int blk = (wy < 0) ? deepslateId : stoneId;
+                                                packed = VoxelSection.pack(blk, bId, 13, 0, false, false, false);
+                                            }
+                                            fillColumnVoxel(arr, wy & 15, lx0, lz0, fillStep, packed);
+                                            anyWritten = true;
+                                        }
                                     }
                                 }
 
@@ -1302,20 +1639,32 @@ public final class NoiseColumnLodGenerator {
                                 }
                             }
 
-                            // 4. Coarse far-tile forest canopy silhouette (fillStep >= 4), skip sheer cliffs & under floating islands
+                            // 4. Coarse far-tile forest canopy silhouette (fillStep >= 4), capped to natural rolling woodland
                             int cTop = colCanopyTopY[colIdx];
                             if (cTop != Integer.MIN_VALUE && !hasIsland && secMaxY > gY && secMinY <= cTop
-                                    && computeColumnSlopePerBlock(colGroundY, colsPerChunkAxis, cxIdx, czIdx, fillStep) < 1.25f) {
+                                    && computeColumnSlopePerBlock(colGroundY, colsPerChunkAxis, cxIdx, czIdx, fillStep) < 1.15f) {
                                 TreeCanopyStyle st = colCanopyStyle[colIdx];
                                 int leafId = cachedRegister(blockPalette, blockCache, st.leafBlock());
                                 int snowId = st.snowyTop() ? cachedRegister(blockPalette, blockCache, "minecraft:snow_block") : leafId;
+                                int clampedTop = Math.min(cTop, gY + 4);
                                 int yStart = Math.max(secMinY, gY + 1);
-                                int yEnd = Math.min(secMaxY, cTop);
+                                int yEnd = Math.min(secMaxY, clampedTop);
                                 for (int wy = yStart; wy <= yEnd; wy++) {
-                                    boolean top = (wy == cTop);
+                                    boolean top = (wy == clampedTop);
                                     int blk = (top && st.snowyTop()) ? snowId : leafId;
                                     int packed = VoxelSection.pack(blk, bId, top ? 15 : 14, 0, false, top, true);
                                     fillColumnVoxel(arr, wy & 15, lx0, lz0, fillStep, packed);
+                                    anyWritten = true;
+                                }
+                            } else if (fillStep <= 2 && gY != Integer.MIN_VALUE && !hasIsland
+                                    && gY >= seaLevel && (gY + 1) >= secMinY && (gY + 1) <= secMaxY
+                                    && computeColumnSlopePerBlock(colGroundY, colsPerChunkAxis, cxIdx, czIdx, fillStep) < 0.85f) {
+                                // Procedural grass, wildflowers & pink petals on flat/rolling meadows and plains!
+                                String floraKey = pickProceduralGroundFlora(bKey, colWx, colWz, gY, seaLevel);
+                                if (floraKey != null) {
+                                    int floraId = cachedRegister(blockPalette, blockCache, floraKey);
+                                    int packedFlora = VoxelSection.pack(floraId, bId, 15, 0, false, true, true);
+                                    fillColumnVoxel(arr, (gY + 1) & 15, lx0, lz0, fillStep, packedFlora);
                                     anyWritten = true;
                                 }
                             }
@@ -1412,7 +1761,9 @@ public final class NoiseColumnLodGenerator {
             return new AnchorSample(Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, "minecraft:plains");
         }
 
-        String biomeKey = lookupBiomeKey(biomeSource, climateSampler, wx, topY, wz, biomeKeyCache);
+        Holder<Biome> biomeHolder = lookupBiomeHolder(biomeSource, climateSampler, wx, topY, wz);
+        String biomeKey = resolveBiomeKey(biomeHolder, biomeKeyCache);
+        Biome biomeObj = (biomeHolder != null && biomeHolder.isBound()) ? biomeHolder.value() : null;
 
         // Quick floating-island check only for high near/mid terrain (> seaLevel + 36)
         if (!fastFarMode && topY >= seaLevel + SKY_ISLAND_CHECK_ABOVE_SEA) {
@@ -1420,11 +1771,11 @@ public final class NoiseColumnLodGenerator {
             if (!isSolidDensity(probeFn, ctx, wx, probeBelow, wz)) {
                 int islandBot = refineIslandBottom(probeFn, ctx, wx, wz, probeBelow, topY);
                 int groundY = findGroundBelow(probeFn, ctx, wx, wz, probeBelow - 16, probeBelow, minY);
-                return new AnchorSample(groundY, islandBot, topY, biomeKey);
+                return new AnchorSample(groundY, islandBot, topY, biomeKey, biomeObj);
             }
         }
 
-        return new AnchorSample(topY, Integer.MIN_VALUE, topY, biomeKey);
+        return new AnchorSample(topY, Integer.MIN_VALUE, topY, biomeKey, biomeObj);
     }
 
     private static int findHighestSolidSurface(
@@ -1574,21 +1925,25 @@ public final class NoiseColumnLodGenerator {
         if (topSolid == Integer.MIN_VALUE) {
             return new AnchorSample(Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, "minecraft:plains");
         }
-        String biomeKey = lookupBiomeKey(biomeSource, randomState != null ? randomState.sampler() : null, wx, topSolid, wz, biomeKeyCache);
-        return new AnchorSample(topSolid, Integer.MIN_VALUE, topSolid, biomeKey);
+        Holder<Biome> biomeHolder = lookupBiomeHolder(
+                biomeSource, randomState != null ? randomState.sampler() : null, wx, topSolid, wz);
+        String biomeKey = resolveBiomeKey(biomeHolder, biomeKeyCache);
+        Biome biomeObj = (biomeHolder != null && biomeHolder.isBound()) ? biomeHolder.value() : null;
+        return new AnchorSample(topSolid, Integer.MIN_VALUE, topSolid, biomeKey, biomeObj);
     }
 
-    private static String lookupBiomeKey(
-            BiomeSource biomeSource,
-            Climate.Sampler sampler,
-            int wx,
-            int wy,
-            int wz,
-            IdentityHashMap<Biome, String> biomeKeyCache) {
+    private static Holder<Biome> lookupBiomeHolder(
+            BiomeSource biomeSource, Climate.Sampler sampler, int wx, int wy, int wz) {
         if (biomeSource == null || sampler == null) {
+            return null;
+        }
+        return biomeSource.getNoiseBiome(wx >> 2, wy >> 2, wz >> 2, sampler);
+    }
+
+    private static String resolveBiomeKey(Holder<Biome> holder, IdentityHashMap<Biome, String> biomeKeyCache) {
+        if (holder == null || !holder.isBound()) {
             return "minecraft:plains";
         }
-        Holder<Biome> holder = biomeSource.getNoiseBiome(wx >> 2, wy >> 2, wz >> 2, sampler);
         Biome biomeObj = holder.value();
         String cached = biomeKeyCache.get(biomeObj);
         if (cached != null) {

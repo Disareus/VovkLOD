@@ -1,6 +1,6 @@
 #version 330 core
 
-#ifdef VOVKLOD_EARLY_Z
+#if defined(VOVKLOD_EARLY_Z) && !VOVKLOD_PASS_CUTOUT
 layout(early_fragment_tests) in;
 #endif
 
@@ -26,6 +26,7 @@ flat in vec3 v_QuadLight;
 flat in float v_NightGlowBase;
 flat in float v_DebugMasked;
 flat in int v_TexLayer;
+flat in float v_VoxelScale;
 
 uniform sampler2DArray u_BlockTexArray;
 #if VOVKLOD_IRIS
@@ -90,7 +91,9 @@ void main() {
 
 #if VOVKLOD_PASS_WATER
     vec3 viewDir = -v_RelPos * invDist;
-    float depthFactor = v_DepthFactor;
+    // Soften coarse seafloor depth jumps on distant stride >= 4 tiles so ocean never shows blocky light-blue patches
+    float coarseWaterSmooth = smoothstep(2.0, 8.0, v_VoxelScale) * 0.68;
+    float depthFactor = mix(v_DepthFactor, max(v_DepthFactor, 0.56), coarseWaterSmooth);
     vec3 baseWaterN = v_WaterBaseNormal;
     bool isHorizWater = abs(baseWaterN.y) > 0.5;
     vec3 waterNormal = baseWaterN;
@@ -175,17 +178,17 @@ void main() {
     lit = mix(lit, skyRefl, fresnel * 0.55);
     lit += (u_FogColor.rgb * 0.55 + vec3(0.45)) * spec * u_SkyLightTint;
 #endif
-    float outAlpha = clamp(mix(0.46, 0.90, depthFactor) + fresnel * 0.22, 0.42, 0.96);
+    float outAlpha = clamp(mix(0.46, 0.90, depthFactor) + fresnel * 0.22 + coarseWaterSmooth * 0.14, 0.42, 0.96);
 
 #else
     float detailScale = u_RenderParams.x;
-    if (eyeDist < 640.0 && detailScale > 0.02) {
+    if (eyeDist < 1800.0 && detailScale > 0.02) {
         // Native Minecraft / Voxy sharp pixel-art AA texel filter:
         // ONLY snaps texels when magnifying / near-1:1 (fw < 1.0 texel/px) and smoothly disables before fw == 1.0
         // so distant mipmapped slopes get 100% pure 16x AF linear-space mipmaps with ZERO discontinuities or stipple!
         vec2 sampleUv = v_FaceUv;
         float sharpMag = 0.0;
-        if (eyeDist < 240.0) {
+        if (eyeDist < 384.0) {
             // Half-texel shifted sharp bilinear pixel-art AA (paired with GL_LINEAR mag filter in BlockTextureArray):
             // flattens UV interiors onto exact texel centers (i + 0.5) and anti-aliases cleanly across boundaries!
             vec2 p = v_FaceUv * 16.0 + 0.5;
@@ -197,24 +200,63 @@ void main() {
             sharpMag = min(magWeight.x, magWeight.y);
         }
 
-        float distMipBoost = 1.0 + smoothstep(220.0, 600.0, eyeDist) * 0.22;
-        float gradMult = u_RenderParams.y * distMipBoost;
+        // Keep crisp 16x anisotropic mipmaps across visible mountains (gentle 0.78x gradient sharpening prevents premature mip-4 collapse)
+        float gradMult = u_RenderParams.y * 0.78;
         vec4 texFull = textureGrad(u_BlockTexArray, vec3(sampleUv, float(v_TexLayer)), dUdx * gradMult, dUdy * gradMult);
-        float blendOut = smoothstep(460.0, 640.0, eyeDist);
+#if VOVKLOD_PASS_CUTOUT
+        // Distance-compensated alpha-cutout keeps crisp grass blades & flower petals close up without thinning out at distance!
+        float alphaRef = mix(0.42, 0.16, smoothstep(48.0, 420.0, eyeDist));
+        if (texFull.a < alphaRef) {
+            discard;
+        }
+#endif
+        float blendOut = smoothstep(1400.0, 1800.0, eyeDist);
+
+        // Multi-scale Voxy-grade macro texture detail on coarse voxels (stride >= 2):
+        // When 1-block UV compresses past mip-3 toward a flat 1x1 color, blend in the same authentic block texture
+        // at voxel-appropriate scale (1/2x or 1/4x) so far mountains, blackstone & terracotta keep crisp rock grain!
+#if !VOVKLOD_PASS_CUTOUT
+        if (v_VoxelScale > 1.5 && v_TexLayer > 0 && blendOut < 0.99) {
+            float uvFootprint = max(max(abs(dUdx.x) + abs(dUdy.x), abs(dUdx.y) + abs(dUdy.y)), 0.0);
+            float macroBlend = smoothstep(0.26, 0.85, uvFootprint) * (1.0 - blendOut) * 0.74;
+            if (macroBlend > 0.01) {
+                float invMacro = 1.0 / min(v_VoxelScale, 4.0);
+                vec4 texMacro = textureGrad(
+                        u_BlockTexArray,
+                        vec3(v_FaceUv * invMacro, float(v_TexLayer)),
+                        dUdx * (invMacro * gradMult),
+                        dUdy * (invMacro * gradMult));
+                texFull = mix(texFull, texMacro, macroBlend);
+            }
+        }
+#endif
+
         vec4 texSample = (blendOut > 0.001 || detailScale < 1.0)
                 ? mix(v_TexAvg, texFull, min(detailScale, 1.0) * (1.0 - blendOut))
                 : texFull;
 
-        vec3 albedo = (v_OpaqueFlags.x > 0.5 && v_TexLayer > 0)
-                ? (texSample.rgb * mix(vec3(1.0), v_Color, texSample.a))
-                : (texSample.rgb * v_Color);
+        vec3 albedo;
+        if (v_OpaqueFlags.x > 0.5 && v_TexLayer > 0) {
+            // On coarse distant slopes (stride >= 2), lift grass-side overlay coverage so green hills stay lush
+            // like Voxy instead of exposing 4m/8m brown dirt staircases when grass_block_side averages to dirt!
+            float grassMask = texSample.a;
+            if (v_VoxelScale > 1.5) {
+                float topFrac = 1.0 - fract(-v_FaceUv.y / v_VoxelScale);
+                float coarseTopBand = smoothstep(0.32, 0.72, topFrac);
+                float distGrassLift = clamp((v_VoxelScale - 1.0) * 0.16 + smoothstep(240.0, 680.0, eyeDist) * 0.28, 0.0, 0.62);
+                grassMask = max(grassMask, max(coarseTopBand * 0.88, distGrassLift));
+            }
+            albedo = texSample.rgb * mix(vec3(1.0), v_Color, grassMask);
+        } else {
+            albedo = texSample.rgb * v_Color;
+        }
 
-        // Zero-fetch screen-space micro-relief catchlight (wide 28m margin past blockFade==0 so dFdx/dFdy never crosses active quads!)
-        if (eyeDist < 240.0) {
-            float blockFade = 1.0 - smoothstep(64.0, 212.0, eyeDist);
+        // Screen-space micro-relief + per-block voxel variation across active LoD range (220..760m, with 28m dFdx margin)
+        if (eyeDist < 788.0) {
+            float blockFade = 1.0 - smoothstep(220.0, 760.0, eyeDist);
             float texLum = dot(texFull.rgb, vec3(0.299, 0.587, 0.114));
-            float microBevel = clamp((dFdx(texLum) - dFdy(texLum)) * 0.28, -0.045, 0.045);
-            albedo *= 1.0 + microBevel * v_SunCatch * blockFade * sharpMag;
+            float microBevel = clamp((dFdx(texLum) - dFdy(texLum)) * 0.42, -0.075, 0.075);
+            albedo *= 1.0 + microBevel * v_SunCatch * blockFade * max(sharpMag, 0.40);
 
             vec3 samplePos;
             if (v_AxisGroup == 0) {
@@ -225,7 +267,13 @@ void main() {
                 samplePos = vec3(v_PlaneCoord, -v_FaceUv.y, v_FaceUv.x);
             }
             float blockNoise = hash31(floor(samplePos));
-            albedo *= 1.0 + (blockNoise - 0.5) * v_OpaqueFlags.y * blockFade;
+            albedo *= 1.0 + (blockNoise - 0.5) * (v_OpaqueFlags.y * 1.15) * blockFade;
+        } else {
+            // Crisp voxel-aligned rock/foliage grain so distant greedy quads never collapse into flat plastic sheets
+            float midGrainFade = (1.0 - smoothstep(788.0, 1750.0, eyeDist)) * min(detailScale, 1.0);
+            float grainScale = 1.0 / max(1.0, min(v_VoxelScale, 2.0));
+            float midGrain = hash21(floor(v_FaceUv * grainScale));
+            albedo *= 1.0 + (midGrain - 0.5) * (v_OpaqueFlags.y * 1.25 * midGrainFade);
         }
 
         // Translucent sunlit leaf-canopy backlighting for foliage blocks (native Fancy-forest feel!)
@@ -245,9 +293,12 @@ void main() {
         lit = albedo * v_ShadeAo * v_QuadLight;
 #endif
     } else {
-        // Ultra-fast far-terrain path: ZERO block texture fetches past 640m, with cheap 4-block procedural rock/foliage grain!
-        float farFade = (1.0 - smoothstep(640.0, 1800.0, eyeDist)) * min(detailScale, 1.0);
-        float farGrain = 1.0 + (hash21(floor(v_FaceUv * 0.25)) - 0.5) * (v_OpaqueFlags.y * 1.15 * farFade);
+#if VOVKLOD_PASS_CUTOUT
+        discard;
+#endif
+        // Ultra-fast extreme-horizon path past 1800m: zero block texture fetches + voxel-aligned rock/foliage grain
+        float farFade = (1.0 - smoothstep(1800.0, 3600.0, eyeDist)) * min(detailScale, 1.0);
+        float farGrain = 1.0 + (hash21(floor(v_FaceUv * 0.25)) - 0.5) * (v_OpaqueFlags.y * 1.35 * farFade);
 #if VOVKLOD_IRIS
         vec3 shadowAmbient = mix(vec3(0.84, 0.89, 0.98), clamp(irisSkySmooth * 0.65 + vec3(0.38), 0.45, 1.05), 0.30);
         vec3 shaderLight = mix(shadowAmbient * 0.86, u_IrisSunColor, v_DirectSunFactor);

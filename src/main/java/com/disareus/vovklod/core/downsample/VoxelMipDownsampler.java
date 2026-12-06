@@ -176,7 +176,7 @@ public final class VoxelMipDownsampler {
                     } else {
                         c[0] = v0; c[1] = v1; c[2] = v2; c[3] = v3;
                         c[4] = v4; c[5] = v5; c[6] = v6; c[7] = v7;
-                        outVox = aggregateOctet(scratch);
+                        outVox = aggregateOctet(scratch, px ^ py ^ pz);
                     }
                     parentVoxels[dstIdx] = outVox;
                     if (VoxelSection.isWater(outVox)) {
@@ -245,7 +245,7 @@ public final class VoxelMipDownsampler {
                     } else {
                         c[0] = v0; c[1] = v1; c[2] = v2; c[3] = v3;
                         c[4] = v4; c[5] = v5; c[6] = v6; c[7] = v7;
-                        outVox = aggregateOctet(scratch);
+                        outVox = aggregateOctet(scratch, px ^ py ^ pz);
                     }
                     dstVox[dstIdx] = outVox;
                     if (VoxelSection.isWater(outVox)) {
@@ -364,7 +364,7 @@ public final class VoxelMipDownsampler {
                     c[6] = v6;
                     c[7] = v7;
 
-                    parentVoxels[dstBaseZ + px] = aggregateOctet(scratch);
+                    parentVoxels[dstBaseZ + px] = aggregateOctet(scratch, px ^ py ^ pz);
                 }
             }
         }
@@ -372,7 +372,7 @@ public final class VoxelMipDownsampler {
         return new VoxelVolume(parentX, parentY, parentZ, child.minWorldY(), child.stride() << 1, parentVoxels);
     }
 
-    private static int aggregateOctet(MipScratch scratch) {
+    private static int aggregateOctet(MipScratch scratch, int spatialTieKey) {
         int[] c = scratch.c;
         int opaqueCount = 0;
         int waterCount = 0;
@@ -398,7 +398,7 @@ public final class VoxelMipDownsampler {
         }
 
         if (opaqueCount > 0 && (opaqueCount >= 2 || upperHalfOrExposedOpaque)) {
-            return selectDominantOpaque(scratch);
+            return selectDominantOpaque(scratch, spatialTieKey);
         }
         if (waterCount > 0 && (waterCount >= 2 || upperHalfWater)) {
             return selectDominantWater(scratch);
@@ -406,12 +406,13 @@ public final class VoxelMipDownsampler {
         return 0;
     }
 
-    private static int selectDominantOpaque(MipScratch scratch) {
+    private static int selectDominantOpaque(MipScratch scratch, int spatialTieKey) {
         int[] c = scratch.c;
         int bestBlockId = 0;
         int bestBiomeId = 0;
         boolean bestSurface = false;
         int bestScore = -1;
+        int bestTieRank = -1;
         int maxSkyLight = 0;
         int skyExposedSkySum = 0;
         int skyExposedCount = 0;
@@ -431,18 +432,20 @@ public final class VoxelMipDownsampler {
             boolean surfaceHint = VoxelSection.isFoliageOrSurface(v);
             int sl = VoxelSection.skyLight(v);
 
+            // Balanced weighting: flat top layers (4 grass over 4 dirt -> 16 vs 4) win cleanly,
+            // while a single grass/snow corner on a steep cliff no longer erases 5+ exposed blackstone/terracotta cliff blocks!
             int weight = 1;
             if (i >= 4) {
-                weight += 1; // Top half (dy == 1) wins over buried underlayers
+                weight += 1;
             }
             if (skyExp) {
-                weight += 2; // Sky-exposed top layers (snow, grass, leaves) win over internal stone
+                weight += 1;
                 anySkyExposed = true;
                 skyExposedSkySum += sl;
                 skyExposedCount++;
-            }
-            if (surfaceHint) {
-                weight += 1;
+                if (surfaceHint) {
+                    weight += 1;
+                }
             }
             if (sl > maxSkyLight) {
                 maxSkyLight = sl;
@@ -477,8 +480,11 @@ public final class VoxelMipDownsampler {
             }
             int newWeight = scratch.candWeight[slot] + weight;
             scratch.candWeight[slot] = newWeight;
-            if (newWeight > bestScore) {
+            // Deterministic spatial tie-breaker preserves multi-band terracotta & speckled volcanic/granite mountains!
+            int tieRank = ((spatialTieKey & 1) == 0) ? blockId : (0x7FFFFFFF - blockId);
+            if (newWeight > bestScore || (newWeight == bestScore && tieRank > bestTieRank)) {
                 bestScore = newWeight;
+                bestTieRank = tieRank;
                 bestBlockId = blockId;
                 bestBiomeId = scratch.candBiome[slot];
                 bestSurface = scratch.candSurface[slot];

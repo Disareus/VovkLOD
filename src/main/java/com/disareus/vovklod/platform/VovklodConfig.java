@@ -85,9 +85,9 @@ public final class VovklodConfig {
                 .defineInRange("irisShaderBrightness", 1.0, 0.5, 1.6);
 
         this.turboPreloadMode = builder
-                .comment("Background spiral LOD preloader mode (OFF, TURBO=ultra-fast noise/biome tiles, HYBRID=turbo+nearby features, FEATURES=full server chunks)")
+                .comment("Background spiral Turbo LOD preloader mode (OFF=disabled by default, LOW, MEDIUM, HIGH, EXTREME)")
                 .translation("vovklod.config.turboPreloadMode")
-                .defineEnum("turboPreloadMode", TurboPreloadMode.TURBO);
+                .defineEnum("turboPreloadMode", TurboPreloadMode.OFF);
 
         this.turboPreloadRadiusChunks = builder
                 .comment("Maximum radius in chunks for automatic background LOD preloading around the player")

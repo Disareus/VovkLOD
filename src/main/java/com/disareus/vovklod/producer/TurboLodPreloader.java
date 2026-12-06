@@ -17,7 +17,9 @@ import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.levelgen.GenerationStep;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.structure.Structure;
 import net.minecraft.world.level.levelgen.structure.StructureSet;
 import net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStructurePlacement;
 import net.minecraft.world.level.levelgen.structure.placement.StructurePlacement;
@@ -26,6 +28,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -41,31 +44,25 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
- * Turbo Distant Horizons-style background LOD pregenerator.
+ * Multi-tier background LOD pregenerator ({@code OFF / LOW / MEDIUM / HIGH / EXTREME}).
  *
- * <p>All active modes ({@code TURBO}, {@code HYBRID}, {@code FEATURES}) run the ultra-fast off-server
- * {@link NoiseColumnLodGenerator} first pass so the entire horizon renders within seconds.
- * {@code HYBRID} and {@code FEATURES} additionally upgrade chunks with full MSPT-guarded
- * {@code ChunkStatus.FEATURES} server generation (trees, villages, structures) progressively in the background.
+ * <p>All active presets run the off-server {@link NoiseColumnLodGenerator} + {@link RealSurfaceRuleEvaluator} pass
+ * for fast authentic-block horizons. {@code MEDIUM}, {@code HIGH}, and {@code EXTREME} additionally upgrade nearby
+ * to full-radius chunks with MSPT-guarded {@code ChunkStatus.FEATURES} generation (real trees, villages, structures).
  */
 public final class TurboLodPreloader implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger("VovKLod");
     private static final int MAX_CACHE_SCANS_PER_TICK = 128;
     private static final int MAX_TILE_SCANS_PER_TICK = 128;
     private static final int RECENTER_THRESHOLD_CHUNKS = 4;
+    private static final int STRUCTURE_HUNT_RECENTER_CHUNKS = 16;
     private static final int RECENTER_THRESHOLD_TILES = 2;
-    private static final int NEAR_TURBO_ANCHOR4_RADIUS_CHUNKS = 24;
-    private static final int NEAR_TURBO_ANCHOR8_RADIUS_CHUNKS = 40;
-    private static final int MID_TURBO_ANCHOR8_FILL2_RADIUS_CHUNKS = 60;
-    private static final int MID_TURBO_FILL2_RADIUS_CHUNKS = 76;
-    private static final int FAR_TURBO_ANCHOR16_RADIUS_CHUNKS = 128;
-    private static final int HYBRID_FEATURE_RADIUS_CHUNKS = 64;
-    private static final int STRUCTURE_HUNTER_MAX_RADIUS_CHUNKS = 80;
-    private static final int MAX_PRIORITY_STRUCTURE_QUEUE = 4096;
-    private static final int SERVER_SPIKE_COOLDOWN_TICKS = 30;
+    private static final int STRUCTURE_HUNTER_MAX_RADIUS_CHUNKS = 192;
+    private static final int MAX_PRIORITY_STRUCTURE_QUEUE = 8192;
+    private static final int SERVER_SPIKE_COOLDOWN_TICKS = 20;
     private static final int TURBO_SPIKE_COOLDOWN_TICKS = 6;
-    private static final int SERVER_PENDING_TASK_SOFT_LIMIT = 2;
-    private static final int SERVER_PENDING_TASK_HARD_LIMIT = 4;
+    private static final int SERVER_PENDING_TASK_SOFT_LIMIT = 6;
+    private static final int SERVER_PENDING_TASK_HARD_LIMIT = 12;
 
     /**
      * Real-time integrated-server health snapshot combining smoothed MSPT, recent tick-window mean/peak,
@@ -118,6 +115,8 @@ public final class TurboLodPreloader implements AutoCloseable {
     private int cachedHuntMinR = -1;
     private int cachedHuntMaxR = -1;
     private long[] cachedHuntSpiral = new long[0];
+    private int huntAnchorCx = Integer.MIN_VALUE;
+    private int huntAnchorCz = Integer.MIN_VALUE;
 
     // Fast tile-batch spiral state
     private int anchorTileX = Integer.MIN_VALUE;
@@ -144,7 +143,7 @@ public final class TurboLodPreloader implements AutoCloseable {
 
         // Leave >= 4 hardware threads dedicated to Minecraft Server, Client Render, and Sodium to guarantee 20 TPS!
         int spareCores = Math.max(2, Runtime.getRuntime().availableProcessors() - 4);
-        int turboThreads = Math.max(1, Math.min(4, (spareCores + 1) / 2));
+        int turboThreads = Math.max(2, Math.min(6, (spareCores + 1) / 2));
         AtomicInteger idx = new AtomicInteger(1);
         this.turboPool = Executors.newFixedThreadPool(turboThreads, r -> {
             Thread t = new Thread(r, "vovklod-turbo-" + idx.getAndIncrement());
@@ -323,16 +322,19 @@ public final class TurboLodPreloader implements AutoCloseable {
         }
         ticksSinceServerDispatch++;
 
-        // All active modes run off-server noise/biome synthesis with CPU-only MSPT throttling so 1x1 near tiles NEVER stall on server task queues!
-        tickFastNoiseTiles(overworld, camCx, camCz, vanillaRd, lodRd, maxRadiusCfg, concurrency, health, maxMspt);
+        // All active presets run off-server SurfaceRules noise/biome synthesis scaled by the preset's batch & grid budget
+        tickFastNoiseTiles(overworld, camCx, camCz, vanillaRd, lodRd, mode, maxRadiusCfg, concurrency, health, maxMspt);
 
-        if (mode == TurboPreloadMode.HYBRID) {
-            int hybridMaxR = Math.min(Math.min(lodRd, maxRadiusCfg), HYBRID_FEATURE_RADIUS_CHUNKS);
-            tickServerFeaturesSpiral(server, overworld, camCx, camCz, vanillaRd, hybridMaxR, 1, 4, health, maxMspt);
-        } else if (mode == TurboPreloadMode.FEATURES) {
-            int fullMaxR = Math.min(lodRd, maxRadiusCfg);
-            int maxJobs = Math.max(1, Math.min(2, concurrency));
-            tickServerFeaturesSpiral(server, overworld, camCx, camCz, vanillaRd, fullMaxR, maxJobs, 3, health, maxMspt);
+        if (mode.usesServerFeatures() || mode.usesStructureHunt()) {
+            int cappedMaxR = Math.min(lodRd, maxRadiusCfg);
+            int featureMaxR = mode.usesServerFeatures() ? Math.min(cappedMaxR, mode.featuresMaxRadiusChunks()) : 0;
+            int huntMaxR = mode.usesStructureHunt()
+                    ? Math.min(cappedMaxR, Math.min(mode.structureHuntMaxRadiusChunks(), STRUCTURE_HUNTER_MAX_RADIUS_CHUNKS))
+                    : 0;
+            int maxJobs = Math.max(1, Math.min(mode.maxServerFeatureJobs(), concurrency));
+            tickServerFeaturesSpiral(
+                    server, overworld, camCx, camCz, vanillaRd, featureMaxR, huntMaxR,
+                    maxJobs, mode.featureDispatchIntervalTicks(), health, maxMspt);
         }
     }
 
@@ -342,6 +344,7 @@ public final class TurboLodPreloader implements AutoCloseable {
             int camCz,
             int vanillaRd,
             int lodRd,
+            TurboPreloadMode mode,
             int maxRadiusCfg,
             int concurrency,
             ServerHealth health,
@@ -384,8 +387,8 @@ public final class TurboLodPreloader implements AutoCloseable {
         ChunkGenerator generator = chunkSource.getGenerator();
         RandomState randomState = chunkSource.randomState();
         long epochNow = resetEpoch.get();
-        int fullBatches = Math.max(2, Math.min(8, concurrency));
-        int maxBatchesInFlight = moderateServerLoad ? Math.max(1, Math.min(2, fullBatches / 4)) : fullBatches;
+        int fullBatches = Math.max(1, Math.min(mode.maxNoiseBatches(), Math.max(1, concurrency)));
+        int maxBatchesInFlight = moderateServerLoad ? Math.max(1, Math.min(2, fullBatches / 2)) : fullBatches;
         int maxScans = moderateServerLoad ? 32 : MAX_TILE_SCANS_PER_TICK;
         int scans = 0;
 
@@ -415,32 +418,9 @@ public final class TurboLodPreloader implements AutoCloseable {
             }
 
             int tileDistChunks = VoxelGreedyMesher.nearestChunkChebyshevDistance(camCx, camCz, tx, tz);
-            int anchorStep;
-            int fillStep;
-            if (tileDistChunks <= NEAR_TURBO_ANCHOR4_RADIUS_CHUNKS) {
-                // Ultra-crisp 17x17 anchor grid right outside vanilla chunks: razor-sharp cliffs, beaches & valleys!
-                anchorStep = 4;
-                fillStep = 1;
-            } else if (tileDistChunks <= NEAR_TURBO_ANCHOR8_RADIUS_CHUNKS) {
-                anchorStep = 8;
-                fillStep = 1;
-            } else if (tileDistChunks <= MID_TURBO_ANCHOR8_FILL2_RADIUS_CHUNKS) {
-                // High-fidelity 9x9 anchor grid with 2x2 fill preserves sharp mountain ridges & river valleys!
-                anchorStep = 8;
-                fillStep = 2;
-            } else if (tileDistChunks <= MID_TURBO_FILL2_RADIUS_CHUNKS) {
-                anchorStep = 16;
-                fillStep = 2;
-            } else if (tileDistChunks <= FAR_TURBO_ANCHOR16_RADIUS_CHUNKS) {
-                anchorStep = 16;
-                fillStep = 4;
-            } else {
-                // 3x3 = 9 anchors per 4x4 tile for 3x faster far-horizon synthesis across 128..512 chunks
-                anchorStep = 32;
-                fillStep = 8;
-            }
-
-            boolean fastFarMode = tileDistChunks >= 44;
+            int anchorStep = mode.selectAnchorStep(tileDistChunks);
+            int fillStep = mode.selectFillStep(tileDistChunks);
+            boolean fastFarMode = mode.useFastFarMode(tileDistChunks);
             turboInFlight.incrementAndGet();
             try {
                 turboPool.execute(() -> runFastTileBatch(
@@ -554,12 +534,13 @@ public final class TurboLodPreloader implements AutoCloseable {
             int camCz,
             int vanillaRd,
             int maxR,
+            int huntMaxR,
             int maxServerJobs,
             int baseIntervalTicks,
             ServerHealth health,
             int maxMspt) {
         float hardLimit = Math.max(15.0f, (float) maxMspt);
-        float featureMsptCutoff = Math.min(30.0f, hardLimit * 0.75f);
+        float featureMsptCutoff = Math.min(hardLimit * 0.90f, Math.max(36.0f, hardLimit - 4.0f));
         if (health.overloaded()
                 || serverSpikeCooldownTicks > 0
                 || health.pendingTasks() > SERVER_PENDING_TASK_SOFT_LIMIT
@@ -568,38 +549,53 @@ public final class TurboLodPreloader implements AutoCloseable {
             return;
         }
 
-        int effectiveMaxJobs = health.moderateLoad() ? 1 : Math.max(1, maxServerJobs);
-        int minIntervalTicks = health.moderateLoad() ? Math.max(6, baseIntervalTicks * 2) : Math.max(2, baseIntervalTicks);
+        int effectiveMaxJobs = health.moderateLoad() ? Math.max(1, maxServerJobs / 2) : Math.max(1, maxServerJobs);
+        int minIntervalTicks = health.moderateLoad() ? Math.max(3, baseIntervalTicks * 2) : Math.max(1, baseIntervalTicks);
         if (ticksSinceServerDispatch < minIntervalTicks || serverInFlight.get() >= effectiveMaxJobs) {
             return;
         }
 
         int minR = Math.max(2, vanillaRd - 1);
-        if (maxR < minR) {
+        boolean runFullSpiral = maxR >= minR;
+        boolean runHunt = huntMaxR >= minR;
+        if (!runFullSpiral && !runHunt) {
             return;
         }
 
-        boolean shifted = anchorCx == Integer.MIN_VALUE
-                || Math.max(Math.abs(camCx - anchorCx), Math.abs(camCz - anchorCz)) >= RECENTER_THRESHOLD_CHUNKS;
-        boolean radiiChanged = cachedMinR != minR || cachedMaxR != maxR || spiralOffsets.length == 0;
-        if (shifted || radiiChanged) {
-            anchorCx = camCx;
-            anchorCz = camCz;
-            if (radiiChanged) {
-                cachedMinR = minR;
-                cachedMaxR = maxR;
-                spiralOffsets = buildSpiralOffsets(minR, maxR);
-            }
-            spiralCursor = 0;
+        // Trigger Surface-Structure Hunter only when starting, queue drained, or camera moved >= 16 chunks
+        // (never wipe in-flight village/castle queues every 4 chunks while flying!)
+        boolean huntMoved = huntAnchorCx == Integer.MIN_VALUE
+                || Math.max(Math.abs(camCx - huntAnchorCx), Math.abs(camCz - huntAnchorCz)) >= STRUCTURE_HUNT_RECENTER_CHUNKS
+                || cachedHuntMinR != minR
+                || cachedHuntMaxR != huntMaxR;
+        if (runHunt && (huntMoved || priorityStructureChunks.isEmpty())) {
+            huntAnchorCx = camCx;
+            huntAnchorCz = camCz;
             long huntEpoch = structureHuntEpoch.incrementAndGet();
-            priorityStructureChunks.clear();
-            // Cosmic Structure-Hunter: off-server ~2ms hash scan locates all ships, villages, castles & houses first!
-            scheduleStructureHunt(overworld, camCx, camCz, minR, Math.min(maxR, STRUCTURE_HUNTER_MAX_RADIUS_CHUNKS),
-                    resetEpoch.get(), huntEpoch);
+            if (huntMoved) {
+                priorityStructureChunks.clear();
+            }
+            scheduleStructureHunt(overworld, camCx, camCz, minR, huntMaxR, resetEpoch.get(), huntEpoch);
+        }
+
+        if (runFullSpiral) {
+            boolean shifted = anchorCx == Integer.MIN_VALUE
+                    || Math.max(Math.abs(camCx - anchorCx), Math.abs(camCz - anchorCz)) >= RECENTER_THRESHOLD_CHUNKS;
+            boolean radiiChanged = cachedMinR != minR || cachedMaxR != maxR || spiralOffsets.length == 0;
+            if (shifted || radiiChanged) {
+                anchorCx = camCx;
+                anchorCz = camCz;
+                if (radiiChanged) {
+                    cachedMinR = minR;
+                    cachedMaxR = maxR;
+                    spiralOffsets = buildSpiralOffsets(minR, maxR);
+                }
+                spiralCursor = 0;
+            }
         }
 
         long jobEpoch = resetEpoch.get();
-        // Priority 1: Generate chunks containing ships, villages, houses, and structures FIRST (50x faster building visibility!)
+        // Priority 1: Generate chunks containing visible SURFACE structures (villages, mansions, castles, towers, ships) FIRST!
         while (!closed.get() && serverInFlight.get() < effectiveMaxJobs) {
             Long prioKeyObj = priorityStructureChunks.poll();
             if (prioKeyObj == null) {
@@ -620,6 +616,10 @@ public final class TurboLodPreloader implements AutoCloseable {
             dispatchServerChunkGen(
                     server, overworld, ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey), chunkKey,
                     ChunkStatus.FEATURES, hardLimit, jobEpoch);
+            return;
+        }
+
+        if (!runFullSpiral) {
             return;
         }
 
@@ -653,8 +653,72 @@ public final class TurboLodPreloader implements AutoCloseable {
     }
 
     /**
-     * Off-server pure-hash scan of {@link ChunkGeneratorStructureState} locating every vanilla &amp; modded structure
-     * (ships, Viking longships, villages, castles, houses) and queuing their 3x3 chunk footprints ahead of empty ocean/plains!
+     * Returns {@code true} when a {@link StructureSet} contains at least one visible surface/overworld structure
+     * (filtering out underground mineshafts, trial chambers, ancient cities, buried treasures, strongholds, and trail ruins
+     * so the structure hunter never wastes server FEATURES budget on invisible underground structures).
+     */
+    static boolean isVisibleSurfaceStructureKey(String id) {
+        if (id == null || id.isEmpty()) {
+            return true;
+        }
+        String k = id.toLowerCase(Locale.ROOT);
+        return !(k.contains("mineshaft")
+                || k.contains("buried_treasure")
+                || k.contains("trial_chamber")
+                || k.contains("ancient_cit")
+                || k.contains("trail_ruin")
+                || k.contains("stronghold")
+                || k.contains("fossil")
+                || k.contains("amethyst")
+                || k.contains("underground")
+                || k.contains("subterranean")
+                || k.contains("cavern"));
+    }
+
+    private static boolean hasVisibleSurfaceStructure(Holder<StructureSet> holder) {
+        if (holder == null || !holder.isBound()) {
+            return false;
+        }
+        String setKey = holder.unwrapKey().map(k -> k.location().toString()).orElse("");
+        if (!isVisibleSurfaceStructureKey(setKey)) {
+            return false;
+        }
+        List<StructureSet.StructureSelectionEntry> entries = holder.value().structures();
+        if (entries == null || entries.isEmpty()) {
+            return true;
+        }
+        for (StructureSet.StructureSelectionEntry entry : entries) {
+            Holder<Structure> stHolder = entry.structure();
+            if (stHolder == null || !stHolder.isBound()) {
+                continue;
+            }
+            String stKey = stHolder.unwrapKey().map(k -> k.location().toString()).orElse("");
+            if (!isVisibleSurfaceStructureKey(stKey)) {
+                continue;
+            }
+            GenerationStep.Decoration step = stHolder.value().step();
+            if (step != GenerationStep.Decoration.UNDERGROUND_STRUCTURES
+                    && step != GenerationStep.Decoration.UNDERGROUND_DECORATION
+                    && step != GenerationStep.Decoration.STRONGHOLDS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Inner-first 5x5 chunk footprint offsets (center -> 3x3 ring -> 5x5 ring) so full villages, castles & mansions build intact!
+    private static final int[] STRUCT_FOOTPRINT_DX = {
+            0, -1, 0, 1, -1, 1, -1, 0, 1,
+            -2, -1, 0, 1, 2, -2, 2, -2, 2, -2, 2, -2, -1, 0, 1, 2
+    };
+    private static final int[] STRUCT_FOOTPRINT_DZ = {
+            0, -1, -1, -1, 0, 0, 1, 1, 1,
+            -2, -2, -2, -2, -2, -1, -1, 0, 0, 1, 1, 2, 2, 2, 2, 2
+    };
+
+    /**
+     * Off-server pure-hash scan of {@link ChunkGeneratorStructureState} locating every visible vanilla &amp; modded
+     * surface structure (villages, mansions, outposts, pyramids, castles, ships, towers) and queuing their 5x5 chunk footprints!
      */
     private void scheduleStructureHunt(
             ServerLevel overworld, int centerCx, int centerCz, int minR, int huntMaxR, long jobEpoch, long huntEpoch) {
@@ -686,7 +750,7 @@ public final class TurboLodPreloader implements AutoCloseable {
                     }
                     List<StructurePlacement> placements = new ArrayList<>(sets.size());
                     for (Holder<StructureSet> holder : sets) {
-                        if (holder == null || !holder.isBound()) {
+                        if (!hasVisibleSurfaceStructure(holder)) {
                             continue;
                         }
                         StructurePlacement placement = holder.value().placement();
@@ -697,7 +761,7 @@ public final class TurboLodPreloader implements AutoCloseable {
                     if (placements.isEmpty()) {
                         return;
                     }
-                    LongOpenHashSet queued = new LongOpenHashSet(256);
+                    LongOpenHashSet queued = new LongOpenHashSet(512);
                     int added = 0;
                     for (int i = 0; i < huntSpiral.length && added < MAX_PRIORITY_STRUCTURE_QUEUE; i++) {
                         if (closed.get() || jobEpoch != resetEpoch.get() || huntEpoch != structureHuntEpoch.get()) {
@@ -716,17 +780,20 @@ public final class TurboLodPreloader implements AutoCloseable {
                         if (!isStruct) {
                             continue;
                         }
-                        // Queue center + immediate 3x3 footprint so multi-chunk ships, villages & houses build completely!
-                        for (int dz = -1; dz <= 1 && added < MAX_PRIORITY_STRUCTURE_QUEUE; dz++) {
-                            for (int dx = -1; dx <= 1 && added < MAX_PRIORITY_STRUCTURE_QUEUE; dx++) {
-                                long k = ChunkPos.asLong(cx + dx, cz + dz);
-                                if (queued.add(k)) {
-                                    if (huntEpoch != structureHuntEpoch.get() || jobEpoch != resetEpoch.get()) {
-                                        return;
-                                    }
-                                    priorityStructureChunks.add(k);
-                                    added++;
+                        // Queue full 5x5 footprint inner-first so multi-chunk villages, castles, mansions & ships render intact!
+                        for (int fi = 0; fi < STRUCT_FOOTPRINT_DX.length && added < MAX_PRIORITY_STRUCTURE_QUEUE; fi++) {
+                            long k = ChunkPos.asLong(cx + STRUCT_FOOTPRINT_DX[fi], cz + STRUCT_FOOTPRINT_DZ[fi]);
+                            synchronized (TurboLodPreloader.this) {
+                                if (attemptedChunks.contains(k)) {
+                                    continue;
                                 }
+                            }
+                            if (queued.add(k)) {
+                                if (huntEpoch != structureHuntEpoch.get() || jobEpoch != resetEpoch.get()) {
+                                    return;
+                                }
+                                priorityStructureChunks.add(k);
+                                added++;
                             }
                         }
                     }
@@ -825,6 +892,8 @@ public final class TurboLodPreloader implements AutoCloseable {
         sharedAnchors.clear();
         anchorCx = Integer.MIN_VALUE;
         anchorCz = Integer.MIN_VALUE;
+        huntAnchorCx = Integer.MIN_VALUE;
+        huntAnchorCz = Integer.MIN_VALUE;
         anchorTileX = Integer.MIN_VALUE;
         anchorTileZ = Integer.MIN_VALUE;
         cachedMinR = -1;

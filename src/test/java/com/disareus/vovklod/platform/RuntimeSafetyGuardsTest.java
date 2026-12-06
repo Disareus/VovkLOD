@@ -152,4 +152,31 @@ class RuntimeSafetyGuardsTest {
             assertEquals(0, second.dirtyChunkCount());
         }
     }
+
+    @Test
+    void turboPreloadModesDefaultToOffAndScaleIntensityMonotonically() {
+        assertEquals(TurboPreloadMode.OFF, VovklodConfig.CLIENT.turboPreloadMode.getDefault(),
+                "Turbo LOD preloader must default to OFF");
+        assertFalse(TurboPreloadMode.OFF.isEnabled());
+        assertFalse(TurboPreloadMode.OFF.usesServerFeatures());
+
+        assertTrue(TurboPreloadMode.LOW.isEnabled());
+        assertFalse(TurboPreloadMode.LOW.usesServerFeatures());
+        assertTrue(TurboPreloadMode.LOW.usesStructureHunt(),
+                "Even LOW turbo mode must hunt visible surface structures so villages/castles appear from afar");
+        assertTrue(TurboPreloadMode.MEDIUM.usesServerFeatures());
+        assertTrue(TurboPreloadMode.HIGH.usesServerFeatures());
+        assertTrue(TurboPreloadMode.EXTREME.usesServerFeatures());
+
+        assertTrue(TurboPreloadMode.LOW.maxNoiseBatches() < TurboPreloadMode.MEDIUM.maxNoiseBatches());
+        assertTrue(TurboPreloadMode.MEDIUM.maxNoiseBatches() < TurboPreloadMode.HIGH.maxNoiseBatches());
+        assertTrue(TurboPreloadMode.HIGH.maxNoiseBatches() < TurboPreloadMode.EXTREME.maxNoiseBatches());
+
+        assertTrue(TurboPreloadMode.MEDIUM.featuresMaxRadiusChunks() < TurboPreloadMode.HIGH.featuresMaxRadiusChunks());
+        assertTrue(TurboPreloadMode.HIGH.featuresMaxRadiusChunks() < TurboPreloadMode.EXTREME.featuresMaxRadiusChunks());
+
+        assertEquals(4, TurboPreloadMode.EXTREME.selectAnchorStep(40));
+        assertEquals(1, TurboPreloadMode.EXTREME.selectFillStep(40));
+        assertEquals(8, TurboPreloadMode.LOW.selectAnchorStep(16));
+    }
 }

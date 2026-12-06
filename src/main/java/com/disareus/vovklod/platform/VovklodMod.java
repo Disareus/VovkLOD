@@ -2,6 +2,7 @@ package com.disareus.vovklod.platform;
 
 import com.disareus.vovklod.platform.command.LodDebugCommand;
 import com.disareus.vovklod.platform.gui.VovklodConfigScreen;
+import com.disareus.vovklod.producer.RealSurfaceRuleEvaluator;
 import com.disareus.vovklod.producer.StartupLodPrewarmer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -120,6 +121,7 @@ public final class VovklodMod {
 
     private static void onServerStopping(ServerStoppingEvent event) {
         StartupLodPrewarmer.cancelAndCloseUnadopted();
+        RealSurfaceRuleEvaluator.clearCache();
         OverworldLodSession.awaitPendingCloses();
     }
 

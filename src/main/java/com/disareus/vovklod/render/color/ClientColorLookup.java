@@ -1,7 +1,10 @@
 package com.disareus.vovklod.render.color;
 
 import com.disareus.vovklod.core.mesh.ColorResolver;
+import com.disareus.vovklod.producer.LiveChunkSnapshotExtractor;
 import com.mojang.blaze3d.platform.NativeImage;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.color.block.BlockColors;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -49,6 +52,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * Thread-safe {@link ColorResolver} caching split top/side block RGB, biome tints, and {@code 16x16} RGBA texture layers.
  */
 public final class ClientColorLookup implements ColorResolver {
+    private static final Logger LOGGER = LoggerFactory.getLogger("VovKLod");
     public static final int TEX_SIZE = 16;
     public static final int MAX_TEXTURE_LAYERS = 2048;
 
@@ -93,7 +97,9 @@ public final class ClientColorLookup implements ColorResolver {
             TintMode bottomTintMode,
             int fixedTintRgb,
             boolean grassSideOverlay,
-            boolean foliage) {
+            boolean foliage,
+            int subBlockDrop,
+            boolean cutoutCross) {
     }
 
     public record BiomeEntry(int grassRgb, int foliageRgb, int waterRgb) {
@@ -232,6 +238,18 @@ public final class ClientColorLookup implements ColorResolver {
     }
 
     @Override
+    public int resolveSubBlockDrop(String blockId) {
+        BlockEntry entry = this.snapshot.blocks().get(blockId);
+        return entry != null ? entry.subBlockDrop() : 0;
+    }
+
+    @Override
+    public boolean isCutoutCross(String blockId) {
+        BlockEntry entry = this.snapshot.blocks().get(blockId);
+        return entry != null && entry.cutoutCross();
+    }
+
+    @Override
     public int resolveVertexTintRgb(String blockId, String biomeId, byte spanFlags, boolean isTopFace) {
         return resolveVertexTintRgb(blockId, biomeId, (spanFlags & ColorResolver.FLAG_WATER) != 0,
                 isTopFace ? ColorResolver.NORMAL_POS_Y : ColorResolver.NORMAL_POS_Z);
@@ -330,17 +348,37 @@ public final class ClientColorLookup implements ColorResolver {
         int grassCompositeLayer = loadGrassSideComposite(resourceManager, atlasLayers);
 
         Map<String, BlockEntry> blockTable = new HashMap<>(1024);
+        boolean loggedAtlasCap = false;
+        int fallbackFlatBlocks = 0;
         for (Block block : BuiltInRegistries.BLOCK) {
-            String key = BuiltInRegistries.BLOCK.getKey(block).toString();
             BlockState state = block.defaultBlockState();
+            // Skip tiny non-solid props ignored by LiveChunkSnapshotExtractor, while keeping all terrain, leaves,
+            // flowers, grass, ferns, crops, and bushes (OPAQUE_FLORA) inside the 2048-layer BlockTextureArray!
+            LiveChunkSnapshotExtractor.BlockCategory blockCat = LiveChunkSnapshotExtractor.classifyBlock(state);
+            if (blockCat == LiveChunkSnapshotExtractor.BlockCategory.IGNORED_NON_SOLID) {
+                continue;
+            }
+            boolean isFloraBlock = (blockCat == LiveChunkSnapshotExtractor.BlockCategory.OPAQUE_FLORA);
+            String key = BuiltInRegistries.BLOCK.getKey(block).toString();
+            boolean isCrossSprite = isFloraBlock && isCrossModelFloraKey(key);
             BakedModel model = blockRenderer.getBlockModel(state);
 
-            FaceSample topSample = sampleFace(model, state, Direction.UP, random, resourceManager, atlasLayers, spriteStatsCache);
-            FaceSample sideSample = sampleFace(model, state, Direction.NORTH, random, resourceManager, atlasLayers, spriteStatsCache);
-            FaceSample bottomSample = sampleFace(model, state, Direction.DOWN, random, resourceManager, atlasLayers, spriteStatsCache);
+            FaceSample topSample = sampleFace(model, state, Direction.UP, random, resourceManager, atlasLayers, spriteStatsCache, isFloraBlock, isCrossSprite);
+            FaceSample sideSample = sampleFace(model, state, Direction.NORTH, random, resourceManager, atlasLayers, spriteStatsCache, isFloraBlock, isCrossSprite);
+            FaceSample bottomSample = sampleFace(model, state, Direction.DOWN, random, resourceManager, atlasLayers, spriteStatsCache, isFloraBlock, isCrossSprite);
+            if (topSample.texLayer() == 0 && sideSample.texLayer() == 0) {
+                fallbackFlatBlocks++;
+            }
+            if (!loggedAtlasCap && atlasLayers.size() >= MAX_TEXTURE_LAYERS) {
+                loggedAtlasCap = true;
+                LOGGER.warn("VovKLod BlockTextureArray reached {} layer limit; remaining modded blocks will use flat vertex color.",
+                        MAX_TEXTURE_LAYERS);
+            }
 
             TintInfo tintInfo = detectTint(blockColors, state, key, topSample.avgRgb(), tintProbe);
-            boolean forceAllFaceTint = tintInfo.mode() == TintMode.FIXED || tintInfo.mode() == TintMode.FOLIAGE;
+            boolean forceAllFaceTint = tintInfo.mode() == TintMode.FIXED
+                    || tintInfo.mode() == TintMode.FOLIAGE
+                    || (isFloraBlock && tintInfo.mode() == TintMode.GRASS);
             TintMode topTint = (topSample.tinted() || forceAllFaceTint)
                     ? tintInfo.mode()
                     : (state.is(Blocks.GRASS_BLOCK) ? TintMode.GRASS : TintMode.NONE);
@@ -353,9 +391,11 @@ public final class ClientColorLookup implements ColorResolver {
                 sideTexLayer = grassCompositeLayer;
                 grassOverlay = true;
             }
-            boolean isFoliageBlock = block instanceof LeavesBlock
+            boolean isFoliageBlock = isFloraBlock
+                    || block instanceof LeavesBlock
                     || key.contains("leaves")
                     || key.contains("foliage");
+            int subBlockDrop = isFloraBlock ? computeFloraSubBlockDrop(key) : 0;
 
             blockTable.put(key, new BlockEntry(
                     topSample.avgRgb(),
@@ -375,7 +415,9 @@ public final class ClientColorLookup implements ColorResolver {
                     bottomTint,
                     tintInfo.fixedRgb(),
                     grassOverlay,
-                    isFoliageBlock));
+                    isFoliageBlock,
+                    subBlockDrop,
+                    isCrossSprite));
         }
 
         Map<String, BiomeEntry> biomeTable = buildBiomeTable(registryAccess);
@@ -387,6 +429,8 @@ public final class ClientColorLookup implements ColorResolver {
 
         this.atlasSnapshot = new TextureAtlasSnapshot(ATLAS_VERSION.incrementAndGet(), atlasLayers.size(), packed);
         this.snapshot = new ColorSnapshot(Map.copyOf(blockTable), Map.copyOf(biomeTable), waterLayer);
+        LOGGER.info("VovKLod ClientColorLookup ready: {} blocks, {} biomes, {} texture layers ({} flat fallback)",
+                blockTable.size(), biomeTable.size(), atlasLayers.size(), fallbackFlatBlocks);
         if (onReloaded != null) {
             onReloaded.run();
         }
@@ -427,6 +471,32 @@ public final class ClientColorLookup implements ColorResolver {
         return snapshot.biomes().size();
     }
 
+    static boolean isCrossModelFloraKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return false;
+        }
+        // Flat ground carpets stay as ultra-thin 2/16 horizontal quads; upright grass, flowers, ferns, crops & bushes render as real 2-quad X-crosses!
+        return !(key.contains("moss_carpet") || key.contains("pink_petals") || key.contains("lily_pad") || key.contains("leaf_litter"));
+    }
+
+    static int computeFloraSubBlockDrop(String key) {
+        if (key == null || key.isEmpty()) {
+            return 10;
+        }
+        if (key.contains("moss_carpet") || key.contains("pink_petals") || key.contains("lily_pad") || key.contains("leaf_litter")) {
+            return 14; // 2/16 thin ground petals / carpet
+        }
+        if (key.contains("bamboo") || key.contains("sugar_cane")) {
+            return 0; // Full-height vertical stalk
+        }
+        if (key.contains("tall_grass") || key.contains("large_fern") || key.contains("sunflower")
+                || key.contains("lilac") || key.contains("rose_bush") || key.contains("peony")
+                || key.contains("pitcher_plant") || key.contains("berry_bush") || key.contains("sapling")) {
+            return 2; // 14/16 tall meadow/bush silhouette
+        }
+        return 4; // 12/16 natural crossed grass, flower, fern & crop silhouette
+    }
+
     private static FaceSample sampleFace(
             BakedModel model,
             BlockState state,
@@ -434,7 +504,9 @@ public final class ClientColorLookup implements ColorResolver {
             RandomSource random,
             ResourceManager resourceManager,
             List<byte[]> atlasLayers,
-            Map<ResourceLocation, TextureStats> spriteStatsCache) {
+            Map<ResourceLocation, TextureStats> spriteStatsCache,
+            boolean brightCutoutFill,
+            boolean preserveAlpha) {
         TextureAtlasSprite sprite = null;
         TextureAtlasSprite overlaySprite = null;
         boolean tinted = false;
@@ -469,7 +541,7 @@ public final class ClientColorLookup implements ColorResolver {
             }
         }
 
-        TextureStats stats = extractSpriteStats(sprite, resourceManager, atlasLayers, spriteStatsCache);
+        TextureStats stats = extractSpriteStats(sprite, resourceManager, atlasLayers, spriteStatsCache, brightCutoutFill, preserveAlpha);
         if (stats == null) {
             int mapRgb = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0xFFFFFF;
             return new FaceSample(mapRgb, scaleRgb(mapRgb, 0.82f), 6, 0, tinted, false);
@@ -576,38 +648,73 @@ public final class ClientColorLookup implements ColorResolver {
             TextureAtlasSprite sprite,
             ResourceManager resourceManager,
             List<byte[]> atlasLayers,
-            Map<ResourceLocation, TextureStats> spriteStatsCache) {
+            Map<ResourceLocation, TextureStats> spriteStatsCache,
+            boolean brightCutoutFill,
+            boolean preserveAlpha) {
         if (sprite == null) {
             return null;
         }
+        SpriteContents contents;
+        ResourceLocation spriteId;
         try {
-            SpriteContents contents = sprite.contents();
-            ResourceLocation spriteId = contents.name();
-            if (spriteStatsCache.containsKey(spriteId)) {
-                return spriteStatsCache.get(spriteId);
-            }
+            contents = sprite.contents();
+            spriteId = contents.name();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+        ResourceLocation cacheKey = preserveAlpha
+                ? ResourceLocation.fromNamespaceAndPath(spriteId.getNamespace(), spriteId.getPath() + "__alpha")
+                : spriteId;
+        if (spriteStatsCache.containsKey(cacheKey)) {
+            return spriteStatsCache.get(cacheKey);
+        }
 
-            TextureStats stats = analyzeAndRegister(contents.getOriginalImage(), atlasLayers);
-            if (stats == null && contents.byMipLevel != null && contents.byMipLevel.length > 0) {
-                stats = analyzeAndRegister(contents.byMipLevel[0], atlasLayers);
+        // Wrap EVERY texture source independently so Sodium / ModernFix freed NativeImages cleanly fall through
+        // to ResourceManager PNGs instead of aborting to flat MapColor (texLayer = 0)!
+        TextureStats stats = null;
+        try {
+            NativeImage orig = contents.getOriginalImage();
+            if (orig != null) {
+                stats = analyzeAndRegister(orig, atlasLayers, brightCutoutFill, preserveAlpha);
             }
-            if (stats == null && resourceManager != null) {
+        } catch (RuntimeException ignored) {
+            // Fall through to mip level 0
+        }
+        if (stats == null) {
+            try {
+                if (contents.byMipLevel != null && contents.byMipLevel.length > 0 && contents.byMipLevel[0] != null) {
+                    stats = analyzeAndRegister(contents.byMipLevel[0], atlasLayers, brightCutoutFill, preserveAlpha);
+                }
+            } catch (RuntimeException ignored) {
+                // Fall through to ResourceManager PNG
+            }
+        }
+        if (stats == null && resourceManager != null) {
+            try {
                 ResourceLocation texLoc = ResourceLocation.fromNamespaceAndPath(
                         spriteId.getNamespace(), "textures/" + spriteId.getPath() + ".png");
-                stats = loadDirectTexture(texLoc, resourceManager, atlasLayers);
+                stats = loadDirectTexture(texLoc, resourceManager, atlasLayers, brightCutoutFill, preserveAlpha);
+            } catch (RuntimeException ignored) {
+                // Fall back to MapColor
             }
-            spriteStatsCache.put(spriteId, stats);
-            return stats;
-        } catch (RuntimeException ignored) {
-            // Sodium 0.8 / ModernFix may release NativeImage after atlas upload; caller falls back to MapColor
         }
-        return null;
+        spriteStatsCache.put(cacheKey, stats);
+        return stats;
     }
 
     private static TextureStats loadDirectTexture(
             ResourceLocation texLoc,
             ResourceManager resourceManager,
             List<byte[]> atlasLayers) {
+        return loadDirectTexture(texLoc, resourceManager, atlasLayers, false, false);
+    }
+
+    private static TextureStats loadDirectTexture(
+            ResourceLocation texLoc,
+            ResourceManager resourceManager,
+            List<byte[]> atlasLayers,
+            boolean brightCutoutFill,
+            boolean preserveAlpha) {
         if (resourceManager == null) {
             return null;
         }
@@ -616,7 +723,7 @@ public final class ClientColorLookup implements ColorResolver {
             return null;
         }
         try (InputStream in = res.get().open(); NativeImage img = NativeImage.read(in)) {
-            return analyzeAndRegister(img, atlasLayers);
+            return analyzeAndRegister(img, atlasLayers, brightCutoutFill, preserveAlpha);
         } catch (IOException | RuntimeException ignored) {
             return null;
         }
@@ -666,7 +773,8 @@ public final class ClientColorLookup implements ColorResolver {
         }
     }
 
-    private static TextureStats analyzeAndRegister(NativeImage image, List<byte[]> atlasLayers) {
+    private static TextureStats analyzeAndRegister(
+            NativeImage image, List<byte[]> atlasLayers, boolean brightCutoutFill, boolean preserveAlpha) {
         if (image == null) {
             return null;
         }
@@ -754,7 +862,7 @@ public final class ClientColorLookup implements ColorResolver {
 
             int layerIdx = 0;
             if (atlasLayers.size() < MAX_TEXTURE_LAYERS) {
-                byte[] rgba16 = extractRgba16x16(image, false);
+                byte[] rgba16 = extractRgba16x16(image, preserveAlpha, brightCutoutFill);
                 if (rgba16 != null) {
                     layerIdx = atlasLayers.size();
                     atlasLayers.add(rgba16);
@@ -768,6 +876,10 @@ public final class ClientColorLookup implements ColorResolver {
     }
 
     private static byte[] extractRgba16x16(NativeImage image, boolean preserveTransparency) {
+        return extractRgba16x16(image, preserveTransparency, false);
+    }
+
+    private static byte[] extractRgba16x16(NativeImage image, boolean preserveTransparency, boolean brightCutoutFill) {
         int w = image.getWidth();
         int h = image.getHeight();
         if (w <= 0 || h <= 0) {
@@ -810,12 +922,15 @@ public final class ClientColorLookup implements ColorResolver {
         if (validCount == 0 && !preserveTransparency) {
             return null;
         }
-        // Only true binary-cutout foliage (leaves with >15% alpha==0 holes) gets deep 0.36x canopy shadow fill!
-        // Semi-transparent blocks (ice, glass) keep bright natural fill (0.92x) so ice NEVER looks like dark stone!
+        // Only true binary-cutout tree leaves get deep 0.36x canopy shadow fill!
+        // Bright flowers/grass/crops (brightCutoutFill=true) keep vivid 0.82x fill so poppies, dandelions, tulips,
+        // wheat, and meadow grass stay colorful instead of darkening into muddy blocks!
         int totalFramePixels = frameSize * frameSize;
         float holeShadowScale = isSemiTransparent
                 ? 0.92f
-                : ((validCount * 100 < totalFramePixels * 85) ? 0.36f : 0.62f);
+                : (brightCutoutFill
+                        ? 0.82f
+                        : ((validCount * 100 < totalFramePixels * 85) ? 0.36f : 0.62f));
         int fillR = validCount > 0 ? Math.min(255, Math.round((rSum / (float) validCount) * holeShadowScale)) : 0;
         int fillG = validCount > 0 ? Math.min(255, Math.round((gSum / (float) validCount) * holeShadowScale)) : 0;
         int fillB = validCount > 0 ? Math.min(255, Math.round((bSum / (float) validCount) * holeShadowScale)) : 0;

@@ -48,6 +48,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             byte[] vertexBytes,
             int indexCount,
             int opaqueIndexCount,
+            int cutoutIndexCount,
             int minWorldY,
             int maxWorldY,
             int solidHorizonY,
@@ -62,9 +63,25 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
                 int opaqueIndexCount,
                 int minWorldY,
                 int maxWorldY,
+                int solidHorizonY,
                 int[] opaqueDirQuads,
                 int[] waterDirQuads) {
-            this(tileX, tileZ, stride, vertexBytes, indexCount, opaqueIndexCount,
+            this(tileX, tileZ, stride, vertexBytes, indexCount, opaqueIndexCount, 0,
+                    minWorldY, maxWorldY, solidHorizonY, opaqueDirQuads, waterDirQuads);
+        }
+
+        public PrebuiltTileMesh(
+                int tileX,
+                int tileZ,
+                int stride,
+                byte[] vertexBytes,
+                int indexCount,
+                int opaqueIndexCount,
+                int minWorldY,
+                int maxWorldY,
+                int[] opaqueDirQuads,
+                int[] waterDirQuads) {
+            this(tileX, tileZ, stride, vertexBytes, indexCount, opaqueIndexCount, 0,
                     minWorldY, maxWorldY, Integer.MIN_VALUE, opaqueDirQuads, waterDirQuads);
         }
     }
@@ -152,6 +169,24 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
                 int[] waterDirQuads);
     }
 
+    @FunctionalInterface
+    public interface CutoutHorizonUploadTryConsumer {
+        boolean tryAccept(
+                int tileX,
+                int tileZ,
+                int stride,
+                ByteBuffer quadData,
+                ByteBuffer indexData,
+                int indexCount,
+                int opaqueIndexCount,
+                int cutoutIndexCount,
+                int minWorldY,
+                int maxWorldY,
+                int solidHorizonY,
+                int[] opaqueDirQuads,
+                int[] waterDirQuads);
+    }
+
     public record TileCoord(int tileX, int tileZ) {
     }
 
@@ -178,6 +213,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             DirectStagingPool.StagingSlot slot,
             int indexCount,
             int opaqueIndexCount,
+            int cutoutIndexCount,
             int minWorldY,
             int maxWorldY,
             int solidHorizonY,
@@ -202,6 +238,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
     private final AtomicInteger inFlightBuilds = new AtomicInteger(0);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile long startupBurstUntilNs;
+    private volatile float screenSpaceScale = 1.0f;
 
     public LodTileMeshCoordinator(
             ChunkLoader chunkLoader,
@@ -249,6 +286,16 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
     }
 
     /**
+     * Updates the screen-space projected pixel scale ({@code 1.0} = 1080p @ 70° FOV) quantized to 0.1 steps so
+     * high-res monitors (1440p/4K) keep crisp 1x1/2x2 voxels without triggering rebuild jitter on minor FOV changes.
+     */
+    public void setScreenSpaceScale(float rawScale) {
+        float clamped = Math.max(0.70f, Math.min(2.50f, rawScale));
+        float quantized = Math.round(clamped * 10.0f) * 0.1f;
+        this.screenSpaceScale = quantized;
+    }
+
+    /**
      * Ingests pre-meshed startup tiles built during the world-loading screen so Frame 1 can blast them directly into VRAM.
      */
     public void ingestPrebuiltMeshes(Collection<PrebuiltTileMesh> meshes) {
@@ -283,6 +330,13 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
     }
 
     public int drainPrebuiltUploadsHorizon(int maxPerFrame, HorizonUploadTryConsumer consumer) {
+        Objects.requireNonNull(consumer, "consumer");
+        return drainPrebuiltUploadsCutout(maxPerFrame,
+                (tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, cutoutIdxCount, minY, maxY, horizonY, opaqueDirs, waterDirs) ->
+                        consumer.tryAccept(tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, minY, maxY, horizonY, opaqueDirs, waterDirs));
+    }
+
+    public int drainPrebuiltUploadsCutout(int maxPerFrame, CutoutHorizonUploadTryConsumer consumer) {
         if (closed.get() || prebuiltUploads.isEmpty()) {
             return 0;
         }
@@ -314,6 +368,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
                     null,
                     mesh.indexCount(),
                     mesh.opaqueIndexCount(),
+                    mesh.cutoutIndexCount(),
                     mesh.minWorldY(),
                     mesh.maxWorldY(),
                     mesh.solidHorizonY(),
@@ -432,7 +487,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
         long jobGeneration;
 
         synchronized (rec) {
-            targetStride = VoxelGreedyMesher.selectStride(nearestDist, rec.stride, quality);
+            targetStride = (quality != null ? quality : LodBlockQuality.HIGH).selectStride(nearestDist, rec.stride, screenSpaceScale);
             if ((!dirtyOnly && rec.state == TileState.UNLOADED)
                     || rec.state == TileState.DIRTY
                     || (!dirtyOnly && rec.state == TileState.READY && rec.stride != targetStride)) {
@@ -551,7 +606,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             synchronized (rec) {
                 rec.queuedDirty = false;
                 if (nearestDist <= lodRenderDistanceChunks && rec.state == TileState.DIRTY) {
-                    targetStride = VoxelGreedyMesher.selectStride(nearestDist, rec.stride, quality);
+                    targetStride = (quality != null ? quality : LodBlockQuality.HIGH).selectStride(nearestDist, rec.stride, screenSpaceScale);
                     rec.state = TileState.MESHING;
                     jobGeneration = jobCounter.incrementAndGet();
                     rec.generation = jobGeneration;
@@ -679,7 +734,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             long jobGeneration;
 
             synchronized (rec) {
-                targetStride = VoxelGreedyMesher.selectStride(nearestDist, rec.stride, quality);
+                targetStride = (quality != null ? quality : LodBlockQuality.HIGH).selectStride(nearestDist, rec.stride, screenSpaceScale);
                 if (rec.state == TileState.UNLOADED
                         || rec.state == TileState.DIRTY
                         || (rec.state == TileState.READY && rec.stride != targetStride)) {
@@ -731,6 +786,13 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
 
     public int drainCompletedUploadsHorizon(int maxPerFrame, HorizonUploadTryConsumer consumer) {
         Objects.requireNonNull(consumer, "consumer");
+        return drainCompletedUploadsCutout(maxPerFrame,
+                (tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, cutoutIdxCount, minY, maxY, horizonY, opaqueDirs, waterDirs) ->
+                        consumer.tryAccept(tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, minY, maxY, horizonY, opaqueDirs, waterDirs));
+    }
+
+    public int drainCompletedUploadsCutout(int maxPerFrame, CutoutHorizonUploadTryConsumer consumer) {
+        Objects.requireNonNull(consumer, "consumer");
         int limit = Math.max(1, maxPerFrame);
         int uploaded = 0;
 
@@ -749,6 +811,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
                             upload.slot().indexBuffer(),
                             upload.indexCount(),
                             upload.opaqueIndexCount(),
+                            upload.cutoutIndexCount(),
                             upload.minWorldY(),
                             upload.maxWorldY(),
                             upload.solidHorizonY(),
@@ -938,7 +1001,8 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             slot.indexBuffer().flip();
             completedUploads.add(new CompletedUpload(
                     tileX, tileZ, effectiveStride, invalidationEpoch, slot,
-                    res.indexCount(), res.opaqueIndexCount(), res.minWorldY(), res.maxWorldY(),
+                    res.indexCount(), res.opaqueIndexCount(), res.cutoutIndexCount(),
+                    res.minWorldY(), res.maxWorldY(),
                     res.solidHorizonY(), res.opaqueDirQuads(), res.waterDirQuads()));
             handoffOwnedByQueue = true;
             // Re-check AFTER enqueue to close TOCTOU window where close()/invalidateAllGpuTiles() raced with add()

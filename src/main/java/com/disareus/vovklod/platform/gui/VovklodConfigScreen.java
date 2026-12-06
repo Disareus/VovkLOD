@@ -45,6 +45,9 @@ public final class VovklodConfigScreen extends Screen {
     private int maxCacheSizeMb;
 
     private PercentSlider shaderBrightnessSlider;
+    private IntStepSlider turboRadiusSlider;
+    private IntStepSlider turboConcurrencySlider;
+    private IntStepSlider turboMsptSlider;
 
     private int leftColX;
     private int rightColX;
@@ -151,29 +154,42 @@ public final class VovklodConfigScreen extends Screen {
 
         // --- RIGHT COLUMN: Turbo Generator & Cache ---
         int ry = contentTopY;
+        boolean turboActive = turboPreloadMode != null && turboPreloadMode.isEnabled();
         addRenderableWidget(CycleButton.<TurboPreloadMode>builder(m -> Component.literal(m.name()))
                 .withValues(TurboPreloadMode.values())
                 .withInitialValue(turboPreloadMode)
                 .create(rightColX, ry, colWidth, ROW_HEIGHT, Component.literal("Turbo Mode"),
-                        (btn, val) -> this.turboPreloadMode = val));
+                        (btn, val) -> {
+                            this.turboPreloadMode = val;
+                            boolean enabled = val != null && val.isEnabled();
+                            if (this.turboRadiusSlider != null) this.turboRadiusSlider.active = enabled;
+                            if (this.turboConcurrencySlider != null) this.turboConcurrencySlider.active = enabled;
+                            if (this.turboMsptSlider != null) this.turboMsptSlider.active = enabled;
+                        }));
         ry += ROW_STEP;
 
-        addRenderableWidget(new IntStepSlider(
+        this.turboRadiusSlider = new IntStepSlider(
                 rightColX, ry, colWidth, ROW_HEIGHT,
                 "Turbo Radius", " ch", 16, 512, 16, turboPreloadRadiusChunks,
-                v -> this.turboPreloadRadiusChunks = v));
+                v -> this.turboPreloadRadiusChunks = v);
+        this.turboRadiusSlider.active = turboActive;
+        addRenderableWidget(this.turboRadiusSlider);
         ry += ROW_STEP;
 
-        addRenderableWidget(new IntStepSlider(
+        this.turboConcurrencySlider = new IntStepSlider(
                 rightColX, ry, colWidth, ROW_HEIGHT,
                 "Concurrency", "", 1, 64, 1, turboPreloadConcurrency,
-                v -> this.turboPreloadConcurrency = v));
+                v -> this.turboPreloadConcurrency = v);
+        this.turboConcurrencySlider.active = turboActive;
+        addRenderableWidget(this.turboConcurrencySlider);
         ry += ROW_STEP;
 
-        addRenderableWidget(new IntStepSlider(
+        this.turboMsptSlider = new IntStepSlider(
                 rightColX, ry, colWidth, ROW_HEIGHT,
                 "Max MSPT", " ms", 15, 100, 5, turboPreloadMaxServerMspt,
-                v -> this.turboPreloadMaxServerMspt = v));
+                v -> this.turboPreloadMaxServerMspt = v);
+        this.turboMsptSlider.active = turboActive;
+        addRenderableWidget(this.turboMsptSlider);
         ry += ROW_STEP;
 
         addRenderableWidget(CycleButton.onOffBuilder(enableCapture)

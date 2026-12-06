@@ -4,10 +4,10 @@ package com.disareus.vovklod.core.mesh;
  * Configurable 3D voxel resolution presets balancing isotropic LOD0..LOD3 fidelity against memory and build cost.
  */
 public enum LodBlockQuality {
-    LOW(8, 36, 88, 184, 0.80f),
-    MEDIUM(18, 52, 112, 216, 0.95f),
-    HIGH(28, 68, 136, 256, 1.05f),
-    ULTRA(40, 96, 180, 320, 1.25f);
+    LOW(16, 56, 128, 256, 0.90f),
+    MEDIUM(32, 88, 176, 320, 1.05f),
+    HIGH(52, 132, 256, 448, 1.25f),
+    ULTRA(72, 184, 352, 512, 1.45f);
 
     private static final int HYSTERESIS_CHUNKS = 4;
 
@@ -45,7 +45,16 @@ public enum LodBlockQuality {
      * Maps nearest-chunk Chebyshev distance to isotropic 3D stride ({@code 1, 2, 4, 8, 16}) with {@code +-4} hysteresis.
      */
     public int selectStride(int nearestChunkDist, int currentStride) {
-        int d = Math.max(0, nearestChunkDist);
+        return selectStride(nearestChunkDist, currentStride, 1.0f);
+    }
+
+    /**
+     * Maps nearest-chunk Chebyshev distance to isotropic 3D stride using a screen-space projected pixel scale
+     * ({@code sseScale}, where {@code 1.0} = 1080p @ 70° FOV, {@code >1.0} = 1440p/4K or zoomed FOV).
+     */
+    public int selectStride(int nearestChunkDist, int currentStride, float sseScale) {
+        float clampedScale = Math.max(0.70f, Math.min(2.50f, sseScale));
+        int d = Math.max(0, Math.round(nearestChunkDist / clampedScale));
         boolean allowStride1 = nearStride1Limit > 0;
         boolean allowStride2 = stride2MaxDist > nearStride1Limit;
         if (currentStride <= 0) {
@@ -64,18 +73,18 @@ public enum LodBlockQuality {
             return 16;
         }
         return switch (currentStride) {
-            case 1 -> (!allowStride1 || d >= nearStride1Limit + HYSTERESIS_CHUNKS) ? selectStride(d, 0) : 1;
+            case 1 -> (!allowStride1 || d >= nearStride1Limit + HYSTERESIS_CHUNKS) ? selectStride(nearestChunkDist, 0, clampedScale) : 1;
             case 2 -> (allowStride1 && d < nearStride1Limit - HYSTERESIS_CHUNKS)
                     ? 1
-                    : ((!allowStride2 || d >= stride2MaxDist + HYSTERESIS_CHUNKS) ? selectStride(d, 0) : 2);
+                    : ((!allowStride2 || d >= stride2MaxDist + HYSTERESIS_CHUNKS) ? selectStride(nearestChunkDist, 0, clampedScale) : 2);
             case 4 -> (allowStride2 && d < stride2MaxDist - HYSTERESIS_CHUNKS)
-                    ? selectStride(d, 0)
-                    : (d >= stride4MaxDist + HYSTERESIS_CHUNKS ? selectStride(d, 0) : 4);
+                    ? selectStride(nearestChunkDist, 0, clampedScale)
+                    : (d >= stride4MaxDist + HYSTERESIS_CHUNKS ? selectStride(nearestChunkDist, 0, clampedScale) : 4);
             case 8 -> d < stride4MaxDist - HYSTERESIS_CHUNKS
-                    ? selectStride(d, 0)
+                    ? selectStride(nearestChunkDist, 0, clampedScale)
                     : (d >= stride8MaxDist + HYSTERESIS_CHUNKS ? 16 : 8);
-            case 16 -> d < stride8MaxDist - HYSTERESIS_CHUNKS ? selectStride(d, 0) : 16;
-            default -> selectStride(d, 0);
+            case 16 -> d < stride8MaxDist - HYSTERESIS_CHUNKS ? selectStride(nearestChunkDist, 0, clampedScale) : 16;
+            default -> selectStride(nearestChunkDist, 0, clampedScale);
         };
     }
 }

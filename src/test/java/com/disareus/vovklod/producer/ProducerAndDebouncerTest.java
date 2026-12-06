@@ -218,9 +218,18 @@ class ProducerAndDebouncerTest {
         assertEquals("minecraft:snow_block", peaks.topBlock());
         assertEquals("minecraft:stone", peaks.subBlock());
 
-        var badlands = NoiseColumnLodGenerator.classifySurface("terralith:bryce_canyon", 90, 63, false);
-        assertEquals("minecraft:red_sand", badlands.topBlock());
-        assertTrue(badlands.subBlock().contains("terracotta"));
+        var badlandsValley = NoiseColumnLodGenerator.classifySurface("minecraft:badlands", 68, 63, false);
+        assertEquals("minecraft:red_sand", badlandsValley.topBlock());
+        assertTrue(badlandsValley.subBlock().contains("terracotta"));
+
+        var badlandsMountain = NoiseColumnLodGenerator.classifySurface("terralith:bryce_canyon", 90, 63, false);
+        assertTrue(badlandsMountain.topBlock().contains("terracotta"),
+                "Badlands plateaus & ceramic mountains above Y=74 must be terracotta, not red_sand: " + badlandsMountain.topBlock());
+        assertTrue(badlandsMountain.subBlock().contains("terracotta"));
+
+        var volcanicPeak = NoiseColumnLodGenerator.classifySurface("terralith:volcanic_peaks", 140, 63, false, 1.5f);
+        assertEquals("minecraft:blackstone", volcanicPeak.topBlock(),
+                "Volcanic mountains must expose blackstone instead of plain stone");
 
         var frozenOcean = NoiseColumnLodGenerator.classifySurface("minecraft:frozen_ocean", 40, 63, true);
         assertEquals("minecraft:gravel", frozenOcean.topBlock());
@@ -307,6 +316,10 @@ class ProducerAndDebouncerTest {
         assertNotNull(cherry);
         assertEquals("minecraft:cherry_leaves", cherry.leafBlock());
 
+        var woodedBadlands = NoiseColumnLodGenerator.classifyTreeCanopy("minecraft:wooded_badlands");
+        assertNotNull(woodedBadlands, "Wooded badlands must synthesize oak canopies instead of returning null");
+        assertEquals("minecraft:oak_leaves", woodedBadlands.leafBlock());
+
         // Synthesize a dark_forest tile at fillStep=1 (3D trees) and verify leaves & logs are placed above ground y=70
         int gridSide = 5;
         NoiseColumnLodGenerator.AnchorSample[] forestAnchors = new NoiseColumnLodGenerator.AnchorSample[gridSide * gridSide];
@@ -339,6 +352,28 @@ class ProducerAndDebouncerTest {
         }
         assertTrue(leafBlocks > 20, "Dark forest Turbo chunk must synthesize 3D procedural leaf canopies");
         assertTrue(logBlocks > 0, "Dark forest Turbo chunk must synthesize tree trunks");
+
+        // Verify visible surface structure filter skips underground mineshafts/trial chambers while keeping villages & castles
+        assertTrue(TurboLodPreloader.isVisibleSurfaceStructureKey("minecraft:villages"));
+        assertTrue(TurboLodPreloader.isVisibleSurfaceStructureKey("minecraft:woodland_mansions"));
+        assertTrue(TurboLodPreloader.isVisibleSurfaceStructureKey("minecraft:pillager_outposts"));
+        assertTrue(TurboLodPreloader.isVisibleSurfaceStructureKey("modded:sky_castle"));
+        assertFalse(TurboLodPreloader.isVisibleSurfaceStructureKey("minecraft:mineshafts"));
+        assertFalse(TurboLodPreloader.isVisibleSurfaceStructureKey("minecraft:trial_chambers"));
+        assertFalse(TurboLodPreloader.isVisibleSurfaceStructureKey("minecraft:ancient_cities"));
+        assertFalse(TurboLodPreloader.isVisibleSurfaceStructureKey("minecraft:buried_treasures"));
+
+        // Verify procedural ground flora places wildflowers/grass in meadows & flower forests while skipping deserts
+        int flowerHits = 0;
+        for (int x = 0; x < 32; x++) {
+            for (int z = 0; z < 32; z++) {
+                if (NoiseColumnLodGenerator.pickProceduralGroundFlora("minecraft:flower_forest", x, z, 72, 63) != null) {
+                    flowerHits++;
+                }
+                assertNull(NoiseColumnLodGenerator.pickProceduralGroundFlora("minecraft:desert", x, z, 72, 63));
+            }
+        }
+        assertTrue(flowerHits > 100, "Flower forest must synthesize rich procedural wildflower & grass patches");
     }
 
     @Test
@@ -347,17 +382,13 @@ class ProducerAndDebouncerTest {
         assertEquals(4, near.anchorStep());
         assertEquals(1, near.fillStep());
 
-        var midNear = StartupLodPrewarmer.selectStartupSteps(32);
+        var midNear = StartupLodPrewarmer.selectStartupSteps(48);
         assertEquals(8, midNear.anchorStep());
         assertEquals(2, midNear.fillStep());
 
-        var mid = StartupLodPrewarmer.selectStartupSteps(48);
-        assertEquals(16, mid.anchorStep());
-        assertEquals(4, mid.fillStep());
-
         var outer = StartupLodPrewarmer.selectStartupSteps(80);
-        assertEquals(32, outer.anchorStep());
-        assertEquals(8, outer.fillStep());
+        assertEquals(16, outer.anchorStep());
+        assertEquals(2, outer.fillStep());
 
         var frozenCliff = NoiseColumnLodGenerator.classifySurface("minecraft:frozen_peaks", 130, 63, false, 2.0f);
         assertEquals("minecraft:packed_ice", frozenCliff.topBlock(), "Steep frozen cliffs must expose packed_ice instead of stone");
@@ -566,8 +597,8 @@ class ProducerAndDebouncerTest {
         assertTrue(spiked.overloaded(), "Single 65ms recent tick spike must trigger immediate overload protection");
         assertTrue(spiked.recentPeakMs() >= 64.9f);
 
-        // Scheduled-task backlog (>4 queued server.execute tasks) must immediately flag overloaded even at low MSPT!
-        var taskBacklog = TurboLodPreloader.evaluateServerHealth(14.0f, healthyTicks, 50, 6, 40);
+        // Scheduled-task backlog (>12 queued server.execute tasks) must immediately flag overloaded even at low MSPT!
+        var taskBacklog = TurboLodPreloader.evaluateServerHealth(14.0f, healthyTicks, 50, 14, 40);
         assertTrue(taskBacklog.overloaded(), "Queued server scheduled-task backlog must trigger immediate backpressure");
 
         // Moderate load: 1 pending task or ~28ms ticks should throttle without full pause
@@ -576,6 +607,69 @@ class ProducerAndDebouncerTest {
         var moderate = TurboLodPreloader.evaluateServerHealth(25.0f, warmTicks, 50, 1, 40);
         assertFalse(moderate.overloaded());
         assertTrue(moderate.moderateLoad(), "26ms server with 1 pending task must enter moderate throttle tier");
+    }
+
+    @Test
+    void badlandsAndVolcanicCliffsPreserveStrataWithoutGrayStone() {
+        int gridSide = 5;
+        NoiseColumnLodGenerator.AnchorSample[] mesaAnchors = new NoiseColumnLodGenerator.AnchorSample[gridSide * gridSide];
+        for (int az = 0; az < gridSide; az++) {
+            for (int ax = 0; ax < gridSide; ax++) {
+                // Steep ceramic cliff: ax <= 1 valley at Y=66, ax >= 2 high mesa plateau at Y=118
+                int y = (ax <= 1) ? 66 : 118;
+                mesaAnchors[az * gridSide + ax] = new NoiseColumnLodGenerator.AnchorSample(y, Integer.MIN_VALUE, y, "minecraft:badlands");
+            }
+        }
+        boolean[] mask = new boolean[16];
+        mask[0] = true; // valley chunk
+        mask[1] = true; // steep cliff ramp chunk (Y=66 -> Y=118)
+        mask[2] = true; // plateau chunk (Y=118)
+        VoxelChunkSnapshot[] mesaTile = NoiseColumnLodGenerator.synthesizeTileFromAnchors(
+                0, 0, -4, 24, -64, 320, 63, 16, 2, mesaAnchors, mask);
+
+        VoxelChunkSnapshot valley = mesaTile[0];
+        assertNotNull(valley);
+        int vValley = valley.voxelAtWorldY(0, 66, 0);
+        assertEquals("minecraft:red_sand", valley.blockPalette().getKey(VoxelSection.blockId(vValley)));
+
+        VoxelChunkSnapshot ramp = mesaTile[1];
+        assertNotNull(ramp);
+        // Check exposed cliff face 12 blocks down inside the ramp (lx=14 has gY~115, adjacent to lower valley)
+        int vRampCliff = ramp.voxelAtWorldY(14, 102, 8);
+        assertFalse(VoxelSection.isAir(vRampCliff));
+        assertTrue(ramp.blockPalette().getKey(VoxelSection.blockId(vRampCliff)).contains("terracotta"),
+                "Exposed Badlands cliff wall must stay terracotta strata instead of reverting to gray stone");
+
+        VoxelChunkSnapshot plateau = mesaTile[2];
+        assertNotNull(plateau);
+        int vTop = plateau.voxelAtWorldY(14, 118, 8);
+        assertTrue(plateau.blockPalette().getKey(VoxelSection.blockId(vTop)).contains("terracotta"),
+                "Mesa plateau top at Y=118 must be terracotta, not red_sand");
+        // Chunk-border cliff face at lx=0, Y=106 (depth=12) must also stay terracotta!
+        int vBorderCliff = plateau.voxelAtWorldY(0, 106, 8);
+        assertFalse(VoxelSection.isAir(vBorderCliff));
+        assertTrue(plateau.blockPalette().getKey(VoxelSection.blockId(vBorderCliff)).contains("terracotta"),
+                "Chunk-border Badlands cliff edge must stay terracotta instead of gray stone");
+
+        // Volcanic peak cliff: must expose blackstone/basalt/deepslate rather than plain minecraft:stone
+        NoiseColumnLodGenerator.AnchorSample[] volcanicAnchors = new NoiseColumnLodGenerator.AnchorSample[gridSide * gridSide];
+        for (int az = 0; az < gridSide; az++) {
+            for (int ax = 0; ax < gridSide; ax++) {
+                int y = 76 + ax * 18;
+                volcanicAnchors[az * gridSide + ax] = new NoiseColumnLodGenerator.AnchorSample(
+                        y, Integer.MIN_VALUE, y, "terralith:volcanic_peaks");
+            }
+        }
+        VoxelChunkSnapshot[] volcanicTile = NoiseColumnLodGenerator.synthesizeTileFromAnchors(
+                0, 0, -4, 24, -64, 320, 63, 16, 2, volcanicAnchors, mask);
+        VoxelChunkSnapshot peak = volcanicTile[2];
+        assertNotNull(peak);
+        int vPeak = peak.voxelAtWorldY(8, 121, 8);
+        assertFalse(VoxelSection.isAir(vPeak));
+        String peakKey = peak.blockPalette().getKey(VoxelSection.blockId(vPeak));
+        assertNotEquals("minecraft:stone", peakKey, "Volcanic peaks must not default to plain minecraft:stone");
+        assertTrue(peakKey.equals("minecraft:blackstone") || peakKey.equals("minecraft:basalt")
+                || peakKey.equals("minecraft:deepslate"), "Expected volcanic rock, got " + peakKey);
     }
 
     @FunctionalInterface

@@ -189,18 +189,20 @@ class VoxelDownsamplerAndMesherTest {
 
     @Test
     void enforcesLodBlockQualityStrideAndHysteresisBands() {
-        // LOW: (8, 36, 88, 184), HIGH: (28, 68, 136, 256)
+        // LOW: (16, 56, 128, 256), HIGH: (52, 132, 256, 448)
         assertEquals(1, VoxelGreedyMesher.selectStride(0, 0, LodBlockQuality.LOW));
-        assertEquals(2, VoxelGreedyMesher.selectStride(12, 0, LodBlockQuality.LOW));
+        assertEquals(2, VoxelGreedyMesher.selectStride(20, 0, LodBlockQuality.LOW));
         assertEquals(1, VoxelGreedyMesher.selectStride(0, 0, LodBlockQuality.HIGH));
-        assertEquals(1, VoxelGreedyMesher.selectStride(27, 0, LodBlockQuality.HIGH));
-        // Hysteresis keeps stride 1 until 28 + 4 = 32
-        assertEquals(1, VoxelGreedyMesher.selectStride(30, 1, LodBlockQuality.HIGH));
-        assertEquals(2, VoxelGreedyMesher.selectStride(32, 1, LodBlockQuality.HIGH));
-        assertEquals(2, VoxelGreedyMesher.selectStride(26, 2, LodBlockQuality.HIGH));
-        assertEquals(1, VoxelGreedyMesher.selectStride(23, 2, LodBlockQuality.HIGH));
-        assertEquals(8, VoxelGreedyMesher.selectStride(160, 0, LodBlockQuality.HIGH));
-        assertEquals(16, VoxelGreedyMesher.selectStride(280, 0, LodBlockQuality.HIGH));
+        assertEquals(1, VoxelGreedyMesher.selectStride(51, 0, LodBlockQuality.HIGH));
+        // Hysteresis keeps stride 1 until 52 + 4 = 56
+        assertEquals(1, VoxelGreedyMesher.selectStride(54, 1, LodBlockQuality.HIGH));
+        assertEquals(2, VoxelGreedyMesher.selectStride(56, 1, LodBlockQuality.HIGH));
+        assertEquals(2, VoxelGreedyMesher.selectStride(50, 2, LodBlockQuality.HIGH));
+        assertEquals(1, VoxelGreedyMesher.selectStride(47, 2, LodBlockQuality.HIGH));
+        assertEquals(8, VoxelGreedyMesher.selectStride(270, 0, LodBlockQuality.HIGH));
+        assertEquals(16, VoxelGreedyMesher.selectStride(460, 0, LodBlockQuality.HIGH));
+        // Screen-space scale (e.g. 1440p / zoom sseScale = 1.5) extends stride=1 proportionally!
+        assertEquals(1, LodBlockQuality.HIGH.selectStride(72, 0, 1.5f));
     }
 
     @Test
@@ -742,5 +744,190 @@ class VoxelDownsamplerAndMesherTest {
         assertFalse(res.overflowed());
         assertEquals(1, res.opaqueDirQuads()[VoxelGreedyMesher.BUCKET_POS_Y],
                 "Identical adjacent opaque faces must greedy-merge across FLAG_SKY_EXPOSED boundary");
+    }
+
+    @Test
+    void downsamplerPreservesCliffRockAndStrataWithoutGrassSmearing() {
+        CanonicalPalette blocks = CanonicalPalette.forBlocks("minecraft:air");
+        CanonicalPalette biomes = CanonicalPalette.forBiomes("minecraft:plains");
+        int grass = blocks.getOrRegister("minecraft:grass_block");
+        int blackstone = blocks.getOrRegister("minecraft:blackstone");
+        int orangeTerra = blocks.getOrRegister("minecraft:orange_terracotta");
+        int redTerra = blocks.getOrRegister("minecraft:red_terracotta");
+        int plains = biomes.getOrRegister("minecraft:plains");
+
+        // 2x2x2 cliff octet: 1 sky-exposed grass block at (1,1,1) beside 5 exposed blackstone cliff voxels -> blackstone must win!
+        int[] cliffVox = new int[8];
+        int bs = VoxelSection.pack(blackstone, plains, 13, 0, false, false, false);
+        int gr = VoxelSection.pack(grass, plains, 15, 0, false, true, true);
+        cliffVox[0] = bs; // (0,0,0)
+        cliffVox[1] = bs; // (1,0,0)
+        cliffVox[2] = bs; // (0,0,1)
+        cliffVox[3] = bs; // (1,0,1)
+        cliffVox[4] = bs; // (0,1,0)
+        cliffVox[7] = gr; // (1,1,1) single grass corner
+        VoxelMipDownsampler.VoxelVolume cliffVol = new VoxelMipDownsampler.VoxelVolume(2, 2, 2, 0, 1, cliffVox);
+        VoxelMipDownsampler.VoxelVolume cliffMip = VoxelMipDownsampler.downsampleStep(cliffVol);
+        assertEquals(blackstone, VoxelSection.blockId(cliffMip.get(0, 0, 0)),
+                "Single top-corner grass block must not smear over 5 exposed blackstone cliff blocks");
+
+        // Equal-weight striped terracotta wall across X=0..3: spatial tie-breaker must preserve both colors instead of flat 1-color blob
+        int[] wallVox = new int[4 * 2 * 2];
+        int oT = VoxelSection.pack(orangeTerra, plains, 13, 0, false, false, false);
+        int rT = VoxelSection.pack(redTerra, plains, 13, 0, false, false, false);
+        for (int y = 0; y < 2; y++) {
+            for (int z = 0; z < 2; z++) {
+                for (int x = 0; x < 4; x++) {
+                    wallVox[(y * 2 + z) * 4 + x] = ((x & 1) == 0) ? oT : rT;
+                }
+            }
+        }
+        VoxelMipDownsampler.VoxelVolume wallVol = new VoxelMipDownsampler.VoxelVolume(4, 2, 2, 0, 1, wallVox);
+        VoxelMipDownsampler.VoxelVolume wallMip = VoxelMipDownsampler.downsampleStep(wallVol);
+        int leftBlk = VoxelSection.blockId(wallMip.get(0, 0, 0));
+        int rightBlk = VoxelSection.blockId(wallMip.get(1, 0, 0));
+        assertNotEquals(leftBlk, rightBlk,
+                "Spatial tie-breaker must preserve multi-band terracotta variety instead of collapsing to one uniform color");
+    }
+
+    @Test
+    void lowProfileFloraMeshesWithSubBlockDropWithoutDarkAoOrGroundHoles() {
+        CanonicalPalette blocks = CanonicalPalette.forBlocks("minecraft:air");
+        CanonicalPalette biomes = CanonicalPalette.forBiomes("minecraft:plains");
+        int grass = blocks.getOrRegister("minecraft:grass_block");
+        int poppy = blocks.getOrRegister("minecraft:poppy");
+        int plains = biomes.getOrRegister("minecraft:plains");
+
+        int sx = 64, sy = 16, sz = 64;
+        int[] voxels = new int[sx * sy * sz];
+        // 4x4 grass floor at y=0, plus a 2x2 poppy patch on top at y=1 (x=1..2, z=1..2)
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                voxels[(0 * sz + z) * sx + x] = VoxelSection.pack(grass, plains, 15, 0, false, true, true);
+            }
+        }
+        for (int z = 1; z <= 2; z++) {
+            for (int x = 1; x <= 2; x++) {
+                voxels[(1 * sz + z) * sx + x] = VoxelSection.pack(poppy, plains, 15, 0, false, true, true);
+            }
+        }
+
+        ColorResolver floraResolver = new ColorResolver() {
+            @Override
+            public int resolveRgb(String blockId, String biomeId, byte spanFlags, boolean isTopFace) {
+                return "minecraft:poppy".equals(blockId) ? 0xD62828 : 0x5EA832;
+            }
+
+            @Override
+            public boolean isFoliage(String blockId) {
+                return "minecraft:poppy".equals(blockId);
+            }
+
+            @Override
+            public int resolveSubBlockDrop(String blockId) {
+                return "minecraft:poppy".equals(blockId) ? 10 : 0;
+            }
+        };
+
+        VoxelMipDownsampler.VoxelVolume vol = new VoxelMipDownsampler.VoxelVolume(sx, sy, sz, 0, 1, voxels);
+        ByteBuffer vOut = ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.nativeOrder());
+        VoxelGreedyMesher.MeshResult res = VoxelGreedyMesher.buildTileMesh(
+                vol, blocks, biomes, floraResolver, 0, 1, null, vOut, null);
+
+        assertFalse(res.overflowed());
+        // +Y bucket must contain BOTH the full 4x4 grass floor (1 quad, zero hole under poppies!) AND the 2x2 merged poppy top (1 quad)
+        assertEquals(2, res.opaqueDirQuads()[VoxelGreedyMesher.BUCKET_POS_Y],
+                "Grass floor under low-profile flora must stay intact and 2x2 poppy patch must greedy-merge to 1 quad");
+        // Verify zero AO shadows cast onto grass floor and subBlockDrop=10 encoded on poppy quads
+        vOut.flip();
+        boolean sawFloraDrop10 = false;
+        for (int q = 0; q < res.quadCount(); q++) {
+            vOut.position(q * VoxelGreedyMesher.QUAD_STRIDE_BYTES);
+            vOut.getInt();
+            int w1 = vOut.getInt();
+            vOut.getInt();
+            int w3 = vOut.getInt();
+            assertEquals(0, (w1 >>> 24) & 0xFF, "Low-profile flora must never cast dark 3D AO shadows onto adjacent grass");
+            if (((w3 >>> 15) & 0xF) == 10) {
+                sawFloraDrop10 = true;
+            }
+        }
+        assertTrue(sawFloraDrop10, "Poppy quads must pack exact 10/16 sub-block drop into w3");
+    }
+
+    @Test
+    void cutoutCrossFloraEmitsTwoCrossedQuadsAndAlphaWeightedMipmapsPreventBlackHalos() {
+        CanonicalPalette blocks = CanonicalPalette.forBlocks("minecraft:air");
+        CanonicalPalette biomes = CanonicalPalette.forBiomes("minecraft:plains");
+        int grass = blocks.getOrRegister("minecraft:grass_block");
+        int shortGrass = blocks.getOrRegister("minecraft:short_grass");
+        int plains = biomes.getOrRegister("minecraft:plains");
+
+        int sx = 64, sy = 16, sz = 64;
+        int[] voxels = new int[sx * sy * sz];
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                voxels[(0 * sz + z) * sx + x] = VoxelSection.pack(grass, plains, 15, 0, false, true, true);
+            }
+        }
+        voxels[(1 * sz + 2) * sx + 2] = VoxelSection.pack(shortGrass, plains, 15, 0, false, true, true);
+
+        ColorResolver crossResolver = new ColorResolver() {
+            @Override
+            public int resolveRgb(String blockId, String biomeId, byte spanFlags, boolean isTopFace) {
+                return 0x5EA832;
+            }
+
+            @Override
+            public boolean isFoliage(String blockId) {
+                return "minecraft:short_grass".equals(blockId);
+            }
+
+            @Override
+            public boolean isCutoutCross(String blockId) {
+                return "minecraft:short_grass".equals(blockId);
+            }
+
+            @Override
+            public int resolveSubBlockDrop(String blockId) {
+                return "minecraft:short_grass".equals(blockId) ? 4 : 0;
+            }
+        };
+
+        VoxelMipDownsampler.VoxelVolume vol = new VoxelMipDownsampler.VoxelVolume(sx, sy, sz, 0, 1, voxels);
+        ByteBuffer vOut = ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.nativeOrder());
+        VoxelGreedyMesher.MeshResult res = VoxelGreedyMesher.buildTileMesh(
+                vol, blocks, biomes, crossResolver, 0, 1, null, vOut, null);
+
+        assertFalse(res.overflowed());
+        assertEquals(1, res.opaqueDirQuads()[VoxelGreedyMesher.BUCKET_POS_Y],
+                "Grass floor underneath crossed flora must remain a single airtight quad");
+        assertEquals(12, res.cutoutIndexCount(),
+                "1 crossed flora voxel must emit exactly 2 diagonal quads (12 indices) in the Cutout slice");
+        // Verify the 2 cutout quads encode NORMAL_CROSS_A (6) and NORMAL_CROSS_B (7)
+        vOut.flip();
+        int opaqueQuads = res.opaqueIndexCount() / 6;
+        vOut.position(opaqueQuads * VoxelGreedyMesher.QUAD_STRIDE_BYTES);
+        int normA = (vOut.getInt() >>> 28) & 0x7;
+        vOut.position((opaqueQuads + 1) * VoxelGreedyMesher.QUAD_STRIDE_BYTES);
+        int normB = (vOut.getInt() >>> 28) & 0x7;
+        assertEquals(VoxelGreedyMesher.NORMAL_CROSS_A, normA);
+        assertEquals(VoxelGreedyMesher.NORMAL_CROSS_B, normB);
+
+        // Alpha-weighted mipmap downsampling: 1 bright red opaque pixel + 3 transparent black pixels must keep pure red (zero black halo!)
+        byte[] src2x2 = new byte[]{
+                (byte) 220, (byte) 30, (byte) 30, (byte) 255,
+                0, 0, 0, 0,
+                0, 0, 0, 0,
+                0, 0, 0, 0
+        };
+        byte[] mip1x1 = BlockTextureArray.downsampleMipLevelLinear(src2x2, 2, 1);
+        int r = mip1x1[0] & 0xFF;
+        int g = mip1x1[1] & 0xFF;
+        int b = mip1x1[2] & 0xFF;
+        int a = mip1x1[3] & 0xFF;
+        assertTrue(r >= 215 && g <= 35 && b <= 35,
+                "Alpha-weighted mipmap must preserve pure petal RGB without dark halo bleeding: rgb=(" + r + "," + g + "," + b + ")");
+        assertTrue(a >= 60 && a <= 68, "Alpha must average cleanly (~64), got " + a);
     }
 }

@@ -80,14 +80,38 @@ public final class BlockTextureArray implements AutoCloseable {
                     int p01 = sBase + (sy1 + sx0) * 4;
                     int p11 = sBase + (sy1 + sx1) * 4;
 
-                    float rLin = 0.25f * (lut[srcRgba[p00] & 0xFF] + lut[srcRgba[p10] & 0xFF]
-                            + lut[srcRgba[p01] & 0xFF] + lut[srcRgba[p11] & 0xFF]);
-                    float gLin = 0.25f * (lut[srcRgba[p00 + 1] & 0xFF] + lut[srcRgba[p10 + 1] & 0xFF]
-                            + lut[srcRgba[p01 + 1] & 0xFF] + lut[srcRgba[p11 + 1] & 0xFF]);
-                    float bLin = 0.25f * (lut[srcRgba[p00 + 2] & 0xFF] + lut[srcRgba[p10 + 2] & 0xFF]
-                            + lut[srcRgba[p01 + 2] & 0xFF] + lut[srcRgba[p11 + 2] & 0xFF]);
-                    int aAvg = ((srcRgba[p00 + 3] & 0xFF) + (srcRgba[p10 + 3] & 0xFF)
-                            + (srcRgba[p01 + 3] & 0xFF) + (srcRgba[p11 + 3] & 0xFF) + 2) >>> 2;
+                    int a00 = srcRgba[p00 + 3] & 0xFF;
+                    int a10 = srcRgba[p10 + 3] & 0xFF;
+                    int a01 = srcRgba[p01 + 3] & 0xFF;
+                    int a11 = srcRgba[p11 + 3] & 0xFF;
+                    int aSum = a00 + a10 + a01 + a11;
+                    int aAvg = (aSum + 2) >>> 2;
+
+                    // Alpha-weighted linear-light averaging prevents transparent cutout margins (RGB=0, A=0)
+                    // from bleeding dark black halos into flowers, grass blades, and leaves at mip levels 1..4!
+                    float rLin;
+                    float gLin;
+                    float bLin;
+                    if (aSum > 0 && aSum < 1020) {
+                        float w00 = a00;
+                        float w10 = a10;
+                        float w01 = a01;
+                        float w11 = a11;
+                        float invW = 1.0f / (float) aSum;
+                        rLin = (lut[srcRgba[p00] & 0xFF] * w00 + lut[srcRgba[p10] & 0xFF] * w10
+                                + lut[srcRgba[p01] & 0xFF] * w01 + lut[srcRgba[p11] & 0xFF] * w11) * invW;
+                        gLin = (lut[srcRgba[p00 + 1] & 0xFF] * w00 + lut[srcRgba[p10 + 1] & 0xFF] * w10
+                                + lut[srcRgba[p01 + 1] & 0xFF] * w01 + lut[srcRgba[p11 + 1] & 0xFF] * w11) * invW;
+                        bLin = (lut[srcRgba[p00 + 2] & 0xFF] * w00 + lut[srcRgba[p10 + 2] & 0xFF] * w10
+                                + lut[srcRgba[p01 + 2] & 0xFF] * w01 + lut[srcRgba[p11 + 2] & 0xFF] * w11) * invW;
+                    } else {
+                        rLin = 0.25f * (lut[srcRgba[p00] & 0xFF] + lut[srcRgba[p10] & 0xFF]
+                                + lut[srcRgba[p01] & 0xFF] + lut[srcRgba[p11] & 0xFF]);
+                        gLin = 0.25f * (lut[srcRgba[p00 + 1] & 0xFF] + lut[srcRgba[p10 + 1] & 0xFF]
+                                + lut[srcRgba[p01 + 1] & 0xFF] + lut[srcRgba[p11 + 1] & 0xFF]);
+                        bLin = 0.25f * (lut[srcRgba[p00 + 2] & 0xFF] + lut[srcRgba[p10 + 2] & 0xFF]
+                                + lut[srcRgba[p01 + 2] & 0xFF] + lut[srcRgba[p11 + 2] & 0xFF]);
+                    }
 
                     int dOff = dRow + (x * 4);
                     dst[dOff] = linearToSrgbByte(rLin);

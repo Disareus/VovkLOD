@@ -60,7 +60,7 @@ public final class StartupLodPrewarmer {
     public static final int DEFAULT_BASE_RADIUS_CHUNKS = 96;
     public static final int DEFAULT_BUDGET_MS = 2000;
     private static final int DRAIN_GRACE_MS = 180;
-    private static final int WORKER_VERTEX_BUF_BYTES = 1024 * 1024; // 1 MB reusable direct buffer per startup worker
+    private static final int WORKER_VERTEX_BUF_BYTES = 4 * 1024 * 1024; // 4 MB reusable direct buffer per startup worker (262k quads/tile!)
     private static volatile ClientColorLookup cachedColorLookup;
 
     public record EntryCenter(int chunkX, int chunkZ, boolean inOverworld) {
@@ -143,16 +143,13 @@ public final class StartupLodPrewarmer {
      * 2x2 near-mid ridges, and 4x4/8x8 distant horizon so Frame 1 looks crisp AND finishes within the startup budget.
      */
     public static AnchorFillSteps selectStartupSteps(int tileDistChunks) {
-        if (tileDistChunks <= 20) {
+        if (tileDistChunks <= 28) {
             return new AnchorFillSteps(4, 1);
         }
-        if (tileDistChunks <= 40) {
+        if (tileDistChunks <= 64) {
             return new AnchorFillSteps(8, 2);
         }
-        if (tileDistChunks <= 68) {
-            return new AnchorFillSteps(16, 4);
-        }
-        return new AnchorFillSteps(32, 8);
+        return new AnchorFillSteps(16, 2);
     }
 
     /**
@@ -350,7 +347,7 @@ public final class StartupLodPrewarmer {
         int distChunks = VoxelGreedyMesher.nearestChunkChebyshevDistance(centerCx, centerCz, tx, tz);
         AnchorFillSteps steps = selectStartupSteps(distChunks);
         int qualityStride = VoxelGreedyMesher.selectStride(distChunks, 0, quality);
-        int startupStride = Math.max(steps.fillStep(), qualityStride);
+        int startupStride = qualityStride;
         boolean crossChunkMerge = (startupStride >= 8)
                 || (startupStride == 4 && (vanillaRdChunks + 4) < quality.stride4MinDistanceChunks());
 
@@ -471,7 +468,7 @@ public final class StartupLodPrewarmer {
 
         job.prebuiltMeshes.add(new LodTileMeshCoordinator.PrebuiltTileMesh(
                 tx, tz, effectiveStride, compactBytes,
-                res.indexCount(), res.opaqueIndexCount(),
+                res.indexCount(), res.opaqueIndexCount(), res.cutoutIndexCount(),
                 res.minWorldY(), res.maxWorldY(), res.solidHorizonY(),
                 res.opaqueDirQuads(), res.waterDirQuads()));
         job.prebuiltTileCount.incrementAndGet();

@@ -81,4 +81,20 @@ public interface ColorResolver {
     default boolean isFoliage(String blockId) {
         return false;
     }
+
+    /**
+     * Returns a vertical top-surface drop in {@code 1/16} block increments ({@code 0..14}) for low-profile flora
+     * (short grass, flowers, petals, carpets, crops) so they render crisply at LOD0 without bloating into full cubes.
+     */
+    default int resolveSubBlockDrop(String blockId) {
+        return 0;
+    }
+
+    /**
+     * Returns {@code true} when the block renders as a 2-quad crossed alpha-cutout sprite (grass, ferns, flowers,
+     * crops, saplings, bushes) in the dedicated Cutout pass instead of a solid opaque cube.
+     */
+    default boolean isCutoutCross(String blockId) {
+        return false;
+    }
 }

@@ -97,8 +97,10 @@ public final class LodShaderProgram implements AutoCloseable {
     public final boolean mdiEnabled;
 
     private Variant opaqueVanilla;
+    private Variant cutoutVanilla;
     private Variant waterVanilla;
     private Variant opaqueIris;
+    private Variant cutoutIris;
     private Variant waterIris;
     private boolean closed;
 
@@ -124,7 +126,7 @@ public final class LodShaderProgram implements AutoCloseable {
                     ? "#version 460 core\n#define VOVKLOD_MDI 1\n#define VOVKLOD_DRAW_ID gl_DrawID\n"
                     : "#version 430 core\n#extension GL_ARB_shader_draw_parameters : require\n#define VOVKLOD_MDI 1\n#define VOVKLOD_DRAW_ID gl_DrawIDARB\n";
             try {
-                initialOpaque = buildVariant(rawVert, rawFrag, mdiPrefix, chosenFragPrefix, false, false);
+                initialOpaque = buildVariant(rawVert, rawFrag, mdiPrefix, chosenFragPrefix, false, false, false);
                 chosenVertPrefix = mdiPrefix;
                 activeMdi = true;
             } catch (RuntimeException ex) {
@@ -133,7 +135,7 @@ public final class LodShaderProgram implements AutoCloseable {
         }
         if (initialOpaque == null && wantEarlyZ) {
             try {
-                initialOpaque = buildVariant(rawVert, rawFrag, chosenVertPrefix, chosenFragPrefix, false, false);
+                initialOpaque = buildVariant(rawVert, rawFrag, chosenVertPrefix, chosenFragPrefix, false, false, false);
             } catch (RuntimeException ex) {
                 LOGGER.warn("VovKLod Early-Z shader compilation failed, falling back to GL3.30 fragment shader: {}", ex.getMessage());
                 chosenFragPrefix = "#version 330 core\n";
@@ -141,7 +143,7 @@ public final class LodShaderProgram implements AutoCloseable {
         }
         if (initialOpaque == null) {
             chosenFragPrefix = "#version 330 core\n";
-            initialOpaque = buildVariant(rawVert, rawFrag, chosenVertPrefix, chosenFragPrefix, false, false);
+            initialOpaque = buildVariant(rawVert, rawFrag, chosenVertPrefix, chosenFragPrefix, false, false, false);
             activeMdi = false;
         }
 
@@ -149,8 +151,9 @@ public final class LodShaderProgram implements AutoCloseable {
         this.fragHeaderPrefix = chosenFragPrefix;
         this.mdiEnabled = activeMdi;
         this.opaqueVanilla = initialOpaque;
-        // Precompile waterVanilla at startup to eliminate mid-gameplay hitch when water first enters frustum
-        this.waterVanilla = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, true, false);
+        // Precompile cutoutVanilla & waterVanilla at startup to eliminate mid-gameplay hitch
+        this.cutoutVanilla = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, false, true, false);
+        this.waterVanilla = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, true, false, false);
         LOGGER.info("VovKLod terrain renderer initialized: mode={}, earlyZ={}",
                 activeMdi ? "GL4.3+ Multi-Draw Arrays Indirect (16B uvec4 Quad Pulling SSBO, Horizon Occlusion)" : "GL3.3 16B uvec4 Quad Pulling TBO (Horizon Occlusion)",
                 chosenFragPrefix.contains("VOVKLOD_EARLY_Z"));
@@ -161,26 +164,42 @@ public final class LodShaderProgram implements AutoCloseable {
     }
 
     public Variant variant(boolean waterPass, boolean irisActive) {
+        return variant(waterPass, false, irisActive);
+    }
+
+    public Variant variant(boolean waterPass, boolean cutoutPass, boolean irisActive) {
         if (closed) {
             throw new IllegalStateException("LodShaderProgram has been closed");
         }
         if (irisActive) {
             if (waterPass) {
                 if (waterIris == null) {
-                    waterIris = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, true, true);
+                    waterIris = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, true, false, true);
                 }
                 return waterIris;
             }
+            if (cutoutPass) {
+                if (cutoutIris == null) {
+                    cutoutIris = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, false, true, true);
+                }
+                return cutoutIris;
+            }
             if (opaqueIris == null) {
-                opaqueIris = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, false, true);
+                opaqueIris = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, false, false, true);
             }
             return opaqueIris;
         }
         if (waterPass) {
             if (waterVanilla == null) {
-                waterVanilla = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, true, false);
+                waterVanilla = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, true, false, false);
             }
             return waterVanilla;
+        }
+        if (cutoutPass) {
+            if (cutoutVanilla == null) {
+                cutoutVanilla = buildVariant(rawVert, rawFrag, vertHeaderPrefix, fragHeaderPrefix, false, true, false);
+            }
+            return cutoutVanilla;
         }
         return opaqueVanilla;
     }
@@ -190,12 +209,16 @@ public final class LodShaderProgram implements AutoCloseable {
         if (!closed) {
             closed = true;
             deleteVariant(opaqueVanilla);
+            deleteVariant(cutoutVanilla);
             deleteVariant(waterVanilla);
             deleteVariant(opaqueIris);
+            deleteVariant(cutoutIris);
             deleteVariant(waterIris);
             opaqueVanilla = null;
+            cutoutVanilla = null;
             waterVanilla = null;
             opaqueIris = null;
+            cutoutIris = null;
             waterIris = null;
         }
     }
@@ -212,8 +235,10 @@ public final class LodShaderProgram implements AutoCloseable {
             String vertPrefix,
             String fragPrefix,
             boolean waterPass,
+            boolean cutoutPass,
             boolean irisActive) {
         String defines = "#define VOVKLOD_PASS_WATER " + (waterPass ? "1" : "0") + "\n"
+                + "#define VOVKLOD_PASS_CUTOUT " + (cutoutPass ? "1" : "0") + "\n"
                 + "#define VOVKLOD_IRIS " + (irisActive ? "1" : "0") + "\n";
         String patchedVert = rawVert.replaceFirst("#version\\s+330\\s+core\\s*", vertPrefix + defines);
         String patchedFrag = rawFrag.replaceFirst("#version\\s+330\\s+core\\s*", fragPrefix + defines);

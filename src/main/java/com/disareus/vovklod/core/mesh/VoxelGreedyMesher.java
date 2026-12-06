@@ -49,6 +49,8 @@ public final class VoxelGreedyMesher {
     public static final int NORMAL_NEG_Z = ColorResolver.NORMAL_NEG_Z; // 3
     public static final int NORMAL_POS_X = ColorResolver.NORMAL_POS_X; // 4
     public static final int NORMAL_NEG_X = ColorResolver.NORMAL_NEG_X; // 5
+    public static final int NORMAL_CROSS_A = 6; // Diagonal cross plane A: (0,0) -> (spanU, spanU)
+    public static final int NORMAL_CROSS_B = 7; // Diagonal cross plane B: (spanU,0) -> (0, spanU)
 
     private static final int[] EMPTY_OPAQUE_BUCKETS = new int[DIR_BUCKET_COUNT];
     private static final int[] EMPTY_WATER_BUCKETS = new int[WATER_BUCKET_COUNT];
@@ -59,20 +61,35 @@ public final class VoxelGreedyMesher {
             int vertexCount,
             int indexCount,
             int opaqueIndexCount,
+            int cutoutIndexCount,
             boolean overflowed,
             int minWorldY,
             int maxWorldY,
             int solidHorizonY,
             int[] opaqueDirQuads,
             int[] waterDirQuads) {
+        public MeshResult(
+                int vertexCount,
+                int indexCount,
+                int opaqueIndexCount,
+                boolean overflowed,
+                int minWorldY,
+                int maxWorldY,
+                int solidHorizonY,
+                int[] opaqueDirQuads,
+                int[] waterDirQuads) {
+            this(vertexCount, indexCount, opaqueIndexCount, 0, overflowed,
+                    minWorldY, maxWorldY, solidHorizonY, opaqueDirQuads, waterDirQuads);
+        }
+
         public MeshResult(int vertexCount, int indexCount, int opaqueIndexCount, boolean overflowed) {
-            this(vertexCount, indexCount, opaqueIndexCount, overflowed,
+            this(vertexCount, indexCount, opaqueIndexCount, 0, overflowed,
                     Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, EMPTY_OPAQUE_BUCKETS, EMPTY_WATER_BUCKETS);
         }
 
         public MeshResult(
                 int vertexCount, int indexCount, int opaqueIndexCount, boolean overflowed, int minWorldY, int maxWorldY) {
-            this(vertexCount, indexCount, opaqueIndexCount, overflowed,
+            this(vertexCount, indexCount, opaqueIndexCount, 0, overflowed,
                     minWorldY, maxWorldY, Integer.MIN_VALUE, EMPTY_OPAQUE_BUCKETS, EMPTY_WATER_BUCKETS);
         }
 
@@ -85,7 +102,7 @@ public final class VoxelGreedyMesher {
                 int maxWorldY,
                 int[] opaqueDirQuads,
                 int[] waterDirQuads) {
-            this(vertexCount, indexCount, opaqueIndexCount, overflowed,
+            this(vertexCount, indexCount, opaqueIndexCount, 0, overflowed,
                     minWorldY, maxWorldY, Integer.MIN_VALUE, opaqueDirQuads, waterDirQuads);
         }
 
@@ -945,7 +962,7 @@ public final class VoxelGreedyMesher {
                     if (waterRawTint[xzIdx] < 0) {
                         waterRawTint[xzIdx] = matCache.tint(blkId, bioId, true, NORMAL_POS_Y);
                     }
-                } else {
+                } else if (!matCache.cutoutCross(blkId) && (stride > 1 || matCache.subBlockDrop(blkId) == 0)) {
                     topOpaqueY[xzIdx] = y;
                     remainingCols--;
                     int tint = matCache.tint(blkId, bioId, false, NORMAL_POS_Y);
@@ -997,6 +1014,13 @@ public final class VoxelGreedyMesher {
 
         int opaqueIndexCount = emitter.indexCount();
 
+        // Pass 1.5: Cutout 2-quad crossed grass, flowers, ferns, crops & bushes (alpha-tested pass, zero Early-Z hit on terrain!)
+        if (scratch.hasAnyCutout && !meshCutoutCrossFlora(
+                grid, activeSizeY, matCache, minBuildHeight, minWorldY, stride, crossChunkMerge, emitter, scratch)) {
+            return emitter.overflowResult(opaqueIndexCount);
+        }
+        int cutoutIndexCount = emitter.indexCount() - opaqueIndexCount;
+
         // Pass 2: Translucent water surface (+Y) and greedy-meshed exposed vertical water edges (+Z, -Z, +X, -X)
         if (scratch.hasAnyWater && !meshWaterFaces(
                 volume1xOrNull, precomputedWaterDrops, grid, activeSizeY, matCache,
@@ -1006,7 +1030,7 @@ public final class VoxelGreedyMesher {
         }
 
         scratch.metaDirty = false;
-        return emitter.successResult(opaqueIndexCount, solidHorizonY, opaqueDirQuads, waterDirQuads);
+        return emitter.successResult(opaqueIndexCount, cutoutIndexCount, solidHorizonY, opaqueDirQuads, waterDirQuads);
     }
 
     private static boolean meshOpaqueFaces(
@@ -1028,19 +1052,26 @@ public final class VoxelGreedyMesher {
         int planeStride = sizeX * sizeZ;
         int[] voxels = grid.voxels();
 
-        // Build L1-cache-resident 64-bit X-row bitmasks for opaque, water, and non-air in ONE single pass
-        // (also detects water underneath opaque overhangs such as cave pools, bridges, and tree canopies!)
+        // Build L1-cache-resident 64-bit X-row bitmasks for opaque, full-height solid occluders, water, and non-air in ONE pass.
+        // At stride == 1, low-profile flora (grass, flowers, petals, crops with subBlockDrop > 0) sits in opaqueBits for meshing
+        // but NOT in solidOccluderBits so it never punches holes in adjacent full blocks or casts dark AO shadow rings on plains!
         int rowCount = activeSizeY * sizeZ;
         long[] opaqueBits = scratch.ensureOpaqueBits(rowCount);
+        long[] solidOccluderBits = scratch.ensureSolidOccluderBits(rowCount);
+        long[] cutoutBits = scratch.ensureCutoutBits(rowCount);
         long[] waterBits = scratch.ensureWaterBits(rowCount);
         long[] nonAirBits = scratch.ensureNonAirBits(rowCount);
+        boolean checkSubDrop = (stride == 1);
         boolean anyWater = false;
+        boolean anyCutout = false;
         for (int y = 0; y < activeSizeY; y++) {
             int yBase = y * planeStride;
             int rowIdxBase = y * sizeZ;
             for (int z = 0; z < sizeZ; z++) {
                 int zOff = yBase + z * sizeX;
                 long oBits = 0L;
+                long sBits = 0L;
+                long cBits = 0L;
                 long wBits = 0L;
                 for (int x = 0; x < sizeX; x++) {
                     int v = voxels[zOff + x];
@@ -1050,58 +1081,70 @@ public final class VoxelGreedyMesher {
                             wBits |= bit;
                             anyWater = true;
                         } else {
-                            oBits |= bit;
+                            int bId = VoxelSection.blockId(v);
+                            if (matCache.cutoutCross(bId)) {
+                                cBits |= bit;
+                                anyCutout = true;
+                            } else {
+                                oBits |= bit;
+                                if (!checkSubDrop || matCache.subBlockDrop(bId) == 0) {
+                                    sBits |= bit;
+                                }
+                            }
                         }
                     }
                 }
                 int rIdx = rowIdxBase + z;
                 opaqueBits[rIdx] = oBits;
+                solidOccluderBits[rIdx] = sBits;
+                cutoutBits[rIdx] = cBits;
                 waterBits[rIdx] = wBits;
                 nonAirBits[rIdx] = oBits | wBits;
             }
         }
         scratch.hasAnyWater = anyWater;
+        scratch.hasAnyCutout = anyCutout;
 
         long[] visX = scratch.ensureVisX(rowCount);
 
         // Emit in exact VBO bucket order: +Y (0), +Z (1), +X (2), -Z (3), -X (4), -Y (5)
         int qBefore = emitter.quadCount();
-        if (!meshOpaqueHorizDir(true, grid, activeSizeY, opaqueBits, matCache, opaqueRawTint, topOpaqueY,
+        if (!meshOpaqueHorizDir(true, grid, activeSizeY, opaqueBits, solidOccluderBits, matCache, opaqueRawTint, topOpaqueY,
                 minBuildHeight, minWorldY, stride, crossChunkMerge, emitter, scratch)) {
             return false;
         }
         opaqueDirQuads[BUCKET_POS_Y] = emitter.quadCount() - qBefore;
 
         qBefore = emitter.quadCount();
-        if (!meshOpaqueZDir(true, grid, activeSizeY, opaqueBits, matCache, minBuildHeight, minWorldY, stride,
+        if (!meshOpaqueZDir(true, grid, activeSizeY, opaqueBits, solidOccluderBits, matCache, minBuildHeight, minWorldY, stride,
                 borderMasks != null ? borderMasks.posZ() : null, crossChunkMerge, emitter, scratch)) {
             return false;
         }
         opaqueDirQuads[BUCKET_POS_Z] = emitter.quadCount() - qBefore;
 
         qBefore = emitter.quadCount();
-        if (!meshOpaqueXDir(true, grid, activeSizeY, opaqueBits, visX, matCache, minBuildHeight, minWorldY, stride,
+        if (!meshOpaqueXDir(true, grid, activeSizeY, opaqueBits, solidOccluderBits, visX, matCache, minBuildHeight, minWorldY, stride,
                 borderMasks != null ? borderMasks.posX() : null, crossChunkMerge, emitter, scratch)) {
             return false;
         }
         opaqueDirQuads[BUCKET_POS_X] = emitter.quadCount() - qBefore;
 
         qBefore = emitter.quadCount();
-        if (!meshOpaqueZDir(false, grid, activeSizeY, opaqueBits, matCache, minBuildHeight, minWorldY, stride,
+        if (!meshOpaqueZDir(false, grid, activeSizeY, opaqueBits, solidOccluderBits, matCache, minBuildHeight, minWorldY, stride,
                 borderMasks != null ? borderMasks.negZ() : null, crossChunkMerge, emitter, scratch)) {
             return false;
         }
         opaqueDirQuads[BUCKET_NEG_Z] = emitter.quadCount() - qBefore;
 
         qBefore = emitter.quadCount();
-        if (!meshOpaqueXDir(false, grid, activeSizeY, opaqueBits, visX, matCache, minBuildHeight, minWorldY, stride,
+        if (!meshOpaqueXDir(false, grid, activeSizeY, opaqueBits, solidOccluderBits, visX, matCache, minBuildHeight, minWorldY, stride,
                 borderMasks != null ? borderMasks.negX() : null, crossChunkMerge, emitter, scratch)) {
             return false;
         }
         opaqueDirQuads[BUCKET_NEG_X] = emitter.quadCount() - qBefore;
 
         qBefore = emitter.quadCount();
-        if (!meshOpaqueHorizDir(false, grid, activeSizeY, opaqueBits, matCache, opaqueRawTint, topOpaqueY,
+        if (!meshOpaqueHorizDir(false, grid, activeSizeY, opaqueBits, solidOccluderBits, matCache, opaqueRawTint, topOpaqueY,
                 minBuildHeight, minWorldY, stride, crossChunkMerge, emitter, scratch)) {
             return false;
         }
@@ -1110,11 +1153,74 @@ public final class VoxelGreedyMesher {
         return true;
     }
 
+    /**
+     * Emits ultra-compact 2-quad crossed X-planes ({@code NORMAL_CROSS_A} &amp; {@code NORMAL_CROSS_B}) for upright
+     * alpha-cutout flora (short/tall grass, ferns, flowers, crops, bushes, saplings) — 2.5x less geometry than 5-face
+     * cubes and authentic Minecraft silhouettes across LOD0..LOD2!
+     */
+    private static boolean meshCutoutCrossFlora(
+            VoxelMipDownsampler.VoxelVolume grid,
+            int activeSizeY,
+            TileMaterialCache matCache,
+            int minBuildHeight,
+            int minWorldY,
+            int stride,
+            boolean crossChunkMerge,
+            Emitter emitter,
+            MesherScratch scratch) {
+        if (stride > 4) {
+            return true; // Past stride 4, distant horizon uses baked terrain/canopy colors
+        }
+        int sizeX = grid.sizeX();
+        int sizeZ = grid.sizeZ();
+        int planeStride = sizeX * sizeZ;
+        int[] voxels = grid.voxels();
+        long[] cutoutBits = scratch.cutoutBits;
+
+        for (int y = 0; y < activeSizeY; y++) {
+            int worldYBase = minWorldY + y * stride;
+            int secIdx = crossChunkMerge ? 0 : clampSectionIndex((worldYBase - minBuildHeight) >> 4);
+            int yBase = y * planeStride;
+            int rowIdxBase = y * sizeZ;
+            for (int z = 0; z < sizeZ; z++) {
+                long cBits = cutoutBits[rowIdxBase + z];
+                if (cBits == 0L) {
+                    continue;
+                }
+                int zOff = z * sizeX;
+                int lcz = crossChunkMerge ? 0 : clampChunkLocal((z * stride) >> 4);
+                int worldZ = z * stride;
+                while (cBits != 0L) {
+                    int x = Long.numberOfTrailingZeros(cBits);
+                    cBits &= (cBits - 1L);
+                    int v = voxels[yBase + zOff + x];
+                    int blockId = VoxelSection.blockId(v);
+                    int biomeId = VoxelSection.biomeId(v);
+                    int texLayer = matCache.texLayer(blockId, false, NORMAL_POS_Z);
+                    int tint = matCache.tint(blockId, biomeId, false, NORMAL_POS_Z);
+                    int rough = matCache.roughness(blockId, false, NORMAL_POS_Z);
+                    int sky = VoxelSection.skyLight(v);
+                    int blk = VoxelSection.blockLight(v);
+                    int lcx = crossChunkMerge ? 0 : clampChunkLocal((x * stride) >> 4);
+                    int flags = packFlags(FLAG_FOLIAGE, texLayer, rough, sky, blk);
+                    int subDrop = (stride == 1) ? matCache.subBlockDrop(blockId) : 0;
+                    int wx = x * stride;
+
+                    if (!emitter.emitCrossPair(wx, worldYBase, worldZ, stride, lcx, lcz, secIdx, tint, flags, subDrop)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     private static boolean meshOpaqueHorizDir(
             boolean isTop,
             VoxelMipDownsampler.VoxelVolume grid,
             int activeSizeY,
             long[] opaqueBits,
+            long[] solidOccluderBits,
             TileMaterialCache matCache,
             int[] opaqueRawTint,
             int[] topOpaqueY,
@@ -1151,7 +1257,7 @@ public final class VoxelGreedyMesher {
                 if (rowBits == 0L) {
                     continue;
                 }
-                long nBits = nyInBounds ? opaqueBits[nyRowIdxBase + z] : 0L;
+                long nBits = nyInBounds ? solidOccluderBits[nyRowIdxBase + z] : 0L;
                 long vis = rowBits & ~nBits;
                 if (vis == 0L) {
                     continue;
@@ -1164,9 +1270,9 @@ public final class VoxelGreedyMesher {
                 long rNext = 0L;
                 boolean hasAoOccluders = false;
                 if (nyInBounds) {
-                    rPrev = (z > 0) ? opaqueBits[nyRowIdxBase + z - 1] : 0L;
+                    rPrev = (z > 0) ? solidOccluderBits[nyRowIdxBase + z - 1] : 0L;
                     rCurr = nBits;
-                    rNext = (z + 1 < sizeZ) ? opaqueBits[nyRowIdxBase + z + 1] : 0L;
+                    rNext = (z + 1 < sizeZ) ? solidOccluderBits[nyRowIdxBase + z + 1] : 0L;
                     hasAoOccluders = (rPrev | rCurr | rNext) != 0L;
                 }
 
@@ -1215,10 +1321,11 @@ public final class VoxelGreedyMesher {
 
                     int lcx = crossChunkMerge ? 0 : clampChunkLocal((x * stride) >> 4);
                     int baseFlags = matCache.foliage(blockId) ? FLAG_FOLIAGE : 0;
+                    int subDrop = (isTop && stride == 1) ? matCache.subBlockDrop(blockId) : 0;
 
                     int idx = zOff + x;
                     scratch.meta[idx] = packSliceMeta(ao4, baseFlags, sky, blk, secIdx, lcx, lcz);
-                    scratch.tex[idx] = (texLayer & 0x7FF) | ((rough & 0xF) << 12);
+                    scratch.tex[idx] = (texLayer & 0x7FF) | ((rough & 0xF) << 12) | ((subDrop & 0xF) << 16);
                     scratch.tint[idx] = tint & 0xFFFFFF;
                 }
             }
@@ -1235,6 +1342,7 @@ public final class VoxelGreedyMesher {
             VoxelMipDownsampler.VoxelVolume grid,
             int activeSizeY,
             long[] opaqueBits,
+            long[] solidOccluderBits,
             TileMaterialCache matCache,
             int minBuildHeight,
             int minWorldY,
@@ -1266,7 +1374,7 @@ public final class VoxelGreedyMesher {
                     continue;
                 }
                 long nBits = azInBounds
-                        ? opaqueBits[rowIdxBase + az]
+                        ? solidOccluderBits[rowIdxBase + az]
                         : ((outerZMask != null && y < outerZMask.length) ? outerZMask[y] : 0L);
                 long vis = rowBits & ~nBits;
                 if (vis == 0L) {
@@ -1285,14 +1393,11 @@ public final class VoxelGreedyMesher {
                 long rAbove = 0L;
                 boolean hasAoOccluders = false;
                 if (azInBounds) {
-                    rBelow = (y > 0) ? opaqueBits[(y - 1) * sizeZ + az] : 0L;
+                    rBelow = (y > 0) ? solidOccluderBits[(y - 1) * sizeZ + az] : 0L;
                     rCurr = nBits;
-                    rAbove = (y + 1 < activeSizeY) ? opaqueBits[(y + 1) * sizeZ + az] : 0L;
+                    rAbove = (y + 1 < activeSizeY) ? solidOccluderBits[(y + 1) * sizeZ + az] : 0L;
                     hasAoOccluders = (rBelow | rCurr | rAbove) != 0L;
                 }
-
-                if (y < minY) minY = y;
-                if (y > maxY) maxY = y;
 
                 while (vis != 0L) {
                     int x = Long.numberOfTrailingZeros(vis);
@@ -1300,9 +1405,18 @@ public final class VoxelGreedyMesher {
 
                     int v = voxels[rowZ + x];
                     int neighbor = azInBounds ? voxels[rowAz + x] : 0;
+                    int blockId = VoxelSection.blockId(v);
+                    int subDrop = (stride == 1) ? matCache.subBlockDrop(blockId) : 0;
+                    // Cull internal side faces between adjacent equal/taller flora tufts (wheat/grass/flower patches)
+                    if (subDrop > 0 && !VoxelSection.isAir(neighbor) && !VoxelSection.isWater(neighbor)
+                            && matCache.subBlockDrop(VoxelSection.blockId(neighbor)) <= subDrop) {
+                        continue;
+                    }
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
 
                     int ao4 = 0;
-                    if (hasAoOccluders) {
+                    if (hasAoOccluders && subDrop == 0) {
                         long xmBit = (x > 0) ? (1L << (x - 1)) : 0L;
                         long xBit = 1L << x;
                         long xpBit = (x + 1 < sizeX) ? (1L << (x + 1)) : 0L;
@@ -1321,7 +1435,6 @@ public final class VoxelGreedyMesher {
                         ao4 = isPosZ ? packAo4(aoMP, aoMM, aoPM, aoPP) : packAo4(aoPP, aoPM, aoMM, aoMP);
                     }
 
-                    int blockId = VoxelSection.blockId(v);
                     int biomeId = VoxelSection.biomeId(v);
                     int texLayer = matCache.texLayer(blockId, false, normalIdx);
                     int tint = matCache.tint(blockId, biomeId, false, normalIdx);
@@ -1338,7 +1451,7 @@ public final class VoxelGreedyMesher {
 
                     int idx = sliceRow + x;
                     scratch.meta[idx] = packSliceMeta(ao4, baseFlags, sky, blk, secIdx, lcx, lcz);
-                    scratch.tex[idx] = (texLayer & 0x7FF) | ((rough & 0xF) << 12);
+                    scratch.tex[idx] = (texLayer & 0x7FF) | ((rough & 0xF) << 12) | ((subDrop & 0xF) << 16);
                     scratch.tint[idx] = tint & 0xFFFFFF;
                 }
             }
@@ -1355,6 +1468,7 @@ public final class VoxelGreedyMesher {
             VoxelMipDownsampler.VoxelVolume grid,
             int activeSizeY,
             long[] opaqueBits,
+            long[] solidOccluderBits,
             long[] visX,
             TileMaterialCache matCache,
             int minBuildHeight,
@@ -1381,8 +1495,7 @@ public final class VoxelGreedyMesher {
                 long rowOr = 0L;
                 for (int z = 0; z < sizeZ; z++) {
                     int idx = rowBase + z;
-                    long row = opaqueBits[idx];
-                    long m = row & ~(row >>> 1);
+                    long m = opaqueBits[idx] & ~(solidOccluderBits[idx] >>> 1);
                     if ((edgeMask & (1L << z)) != 0L) {
                         m &= ~posXEdgeBit;
                     }
@@ -1399,8 +1512,7 @@ public final class VoxelGreedyMesher {
                 long rowOr = 0L;
                 for (int z = 0; z < sizeZ; z++) {
                     int idx = rowBase + z;
-                    long row = opaqueBits[idx];
-                    long m = row & ~(row << 1);
+                    long m = opaqueBits[idx] & ~(solidOccluderBits[idx] << 1);
                     if ((edgeMask & (1L << z)) != 0L) {
                         m &= ~1L;
                     }
@@ -1442,25 +1554,31 @@ public final class VoxelGreedyMesher {
                     if ((visX[rowIdxBase + z] & bit) == 0L) {
                         continue;
                     }
-                    if (y < minY) minY = y;
-                    if (y > maxY) maxY = y;
-
                     int zBase = yBase + z * sizeX;
                     int v = voxels[zBase + x];
                     int neighbor = axInBounds ? voxels[zBase + ax] : 0;
+                    int blockId = VoxelSection.blockId(v);
+                    int subDrop = (stride == 1) ? matCache.subBlockDrop(blockId) : 0;
+                    // Cull internal side faces between adjacent equal/taller flora tufts (wheat/grass/flower patches)
+                    if (subDrop > 0 && !VoxelSection.isAir(neighbor) && !VoxelSection.isWater(neighbor)
+                            && matCache.subBlockDrop(VoxelSection.blockId(neighbor)) <= subDrop) {
+                        continue;
+                    }
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
 
                     int ao4 = 0;
-                    if (axInBounds) {
+                    if (axInBounds && subDrop == 0) {
                         boolean hasZm = z > 0;
                         boolean hasZp = z + 1 < sizeZ;
-                        int sZm = (hasZm && (opaqueBits[rowIdxBase + z - 1] & axBit) != 0L) ? 1 : 0;
-                        int sZp = (hasZp && (opaqueBits[rowIdxBase + z + 1] & axBit) != 0L) ? 1 : 0;
-                        int sYm = (hasBelow && (opaqueBits[rowBelowBase + z] & axBit) != 0L) ? 1 : 0;
-                        int sYp = (hasAbove && (opaqueBits[rowAboveBase + z] & axBit) != 0L) ? 1 : 0;
-                        int cMP = (hasZm && hasAbove && (opaqueBits[rowAboveBase + z - 1] & axBit) != 0L) ? 1 : 0;
-                        int cMM = (hasZm && hasBelow && (opaqueBits[rowBelowBase + z - 1] & axBit) != 0L) ? 1 : 0;
-                        int cPM = (hasZp && hasBelow && (opaqueBits[rowBelowBase + z + 1] & axBit) != 0L) ? 1 : 0;
-                        int cPP = (hasZp && hasAbove && (opaqueBits[rowAboveBase + z + 1] & axBit) != 0L) ? 1 : 0;
+                        int sZm = (hasZm && (solidOccluderBits[rowIdxBase + z - 1] & axBit) != 0L) ? 1 : 0;
+                        int sZp = (hasZp && (solidOccluderBits[rowIdxBase + z + 1] & axBit) != 0L) ? 1 : 0;
+                        int sYm = (hasBelow && (solidOccluderBits[rowBelowBase + z] & axBit) != 0L) ? 1 : 0;
+                        int sYp = (hasAbove && (solidOccluderBits[rowAboveBase + z] & axBit) != 0L) ? 1 : 0;
+                        int cMP = (hasZm && hasAbove && (solidOccluderBits[rowAboveBase + z - 1] & axBit) != 0L) ? 1 : 0;
+                        int cMM = (hasZm && hasBelow && (solidOccluderBits[rowBelowBase + z - 1] & axBit) != 0L) ? 1 : 0;
+                        int cPM = (hasZp && hasBelow && (solidOccluderBits[rowBelowBase + z + 1] & axBit) != 0L) ? 1 : 0;
+                        int cPP = (hasZp && hasAbove && (solidOccluderBits[rowAboveBase + z + 1] & axBit) != 0L) ? 1 : 0;
                         int aoMP = (sZm & sYp) != 0 ? 3 : (sZm + sYp + cMP);
                         int aoMM = (sZm & sYm) != 0 ? 3 : (sZm + sYm + cMM);
                         int aoPM = (sZp & sYm) != 0 ? 3 : (sZp + sYm + cPM);
@@ -1468,7 +1586,6 @@ public final class VoxelGreedyMesher {
                         ao4 = isPosX ? packAo4(aoPP, aoPM, aoMM, aoMP) : packAo4(aoMP, aoMM, aoPM, aoPP);
                     }
 
-                    int blockId = VoxelSection.blockId(v);
                     int biomeId = VoxelSection.biomeId(v);
                     int texLayer = matCache.texLayer(blockId, false, normalIdx);
                     int tint = matCache.tint(blockId, biomeId, false, normalIdx);
@@ -1485,7 +1602,7 @@ public final class VoxelGreedyMesher {
 
                     int idx = sliceRow + z;
                     scratch.meta[idx] = packSliceMeta(ao4, baseFlags, sky, blk, secIdx, lcx, lcz);
-                    scratch.tex[idx] = (texLayer & 0x7FF) | ((rough & 0xF) << 12);
+                    scratch.tex[idx] = (texLayer & 0x7FF) | ((rough & 0xF) << 12) | ((subDrop & 0xF) << 16);
                     scratch.tint[idx] = tint & 0xFFFFFF;
                 }
             }
@@ -1925,8 +2042,9 @@ public final class VoxelGreedyMesher {
                 int secIdx = (meta >>> 20) & 0x1F;
                 int lcx = (meta >>> 25) & 0x3;
                 int lcz = (meta >>> 27) & 0x3;
-                int texLayer = tex & 0xFFF;
+                int texLayer = tex & 0x7FF;
                 int rough = (tex >>> 12) & 0xF;
+                int subDrop = (tex >>> 16) & 0xF;
 
                 int flags = packFlags(baseFlags, texLayer, rough, sky, blk);
                 boolean flip = (aoIdx(ao4, 0) + aoIdx(ao4, 2)) > (aoIdx(ao4, 1) + aoIdx(ao4, 3));
@@ -1937,7 +2055,7 @@ public final class VoxelGreedyMesher {
                 int sz = h * stride;
                 boolean ok = isTop
                         ? emitter.emitAoTopQuad(x0, faceY, z0, sx, sz, lcx, lcz, secIdx, normalIdx,
-                                tint, ao4, flip, flags, 0)
+                                tint, ao4, flip, flags, subDrop)
                         : emitter.emitAoBottomQuad(x0, faceY, z0, sx, sz, lcx, lcz, secIdx, normalIdx,
                                 tint, ao4, flip, flags);
                 if (!ok) {
@@ -2261,17 +2379,20 @@ public final class VoxelGreedyMesher {
                     w++;
                 }
 
+                int subDrop = (tex >>> 16) & 0xF;
                 int h = 1;
-                outer:
-                while (y + h <= maxY) {
-                    int rowBase = (y + h) * sizeX + x;
-                    for (int dx = 0; dx < w; dx++) {
-                        int nIdx = rowBase + dx;
-                        if (sMeta[nIdx] != meta || sTex[nIdx] != tex || sTint[nIdx] != tint) {
-                            break outer;
+                if (subDrop == 0) {
+                    outer:
+                    while (y + h <= maxY) {
+                        int rowBase = (y + h) * sizeX + x;
+                        for (int dx = 0; dx < w; dx++) {
+                            int nIdx = rowBase + dx;
+                            if (sMeta[nIdx] != meta || sTex[nIdx] != tex || sTint[nIdx] != tint) {
+                                break outer;
+                            }
                         }
+                        h++;
                     }
-                    h++;
                 }
 
                 for (int dy = 0; dy < h; dy++) {
@@ -2286,7 +2407,7 @@ public final class VoxelGreedyMesher {
                 int secIdx = (meta >>> 20) & 0x1F;
                 int lcx = (meta >>> 25) & 0x3;
                 int lcz = (meta >>> 27) & 0x3;
-                int texLayer = tex & 0xFFF;
+                int texLayer = tex & 0x7FF;
                 int rough = (tex >>> 12) & 0xF;
 
                 int flags = packFlags(baseFlags, texLayer, rough, sky, blk);
@@ -2301,7 +2422,7 @@ public final class VoxelGreedyMesher {
 
                 if (!emitter.emitAoSideQuad(
                         xA, faceZ, xB, faceZ, yLo, yHi,
-                        lcx, lcz, secIdx, normalIdx, tint, ao4, flip, flags, 0)) {
+                        lcx, lcz, secIdx, normalIdx, tint, ao4, flip, flags, subDrop)) {
                     return false;
                 }
                 x += w - 1;
@@ -2346,17 +2467,20 @@ public final class VoxelGreedyMesher {
                     w++;
                 }
 
+                int subDrop = (tex >>> 16) & 0xF;
                 int h = 1;
-                outer:
-                while (y + h <= maxY) {
-                    int rowBase = (y + h) * sizeZ + z;
-                    for (int dz = 0; dz < w; dz++) {
-                        int nIdx = rowBase + dz;
-                        if (sMeta[nIdx] != meta || sTex[nIdx] != tex || sTint[nIdx] != tint) {
-                            break outer;
+                if (subDrop == 0) {
+                    outer:
+                    while (y + h <= maxY) {
+                        int rowBase = (y + h) * sizeZ + z;
+                        for (int dz = 0; dz < w; dz++) {
+                            int nIdx = rowBase + dz;
+                            if (sMeta[nIdx] != meta || sTex[nIdx] != tex || sTint[nIdx] != tint) {
+                                break outer;
+                            }
                         }
+                        h++;
                     }
-                    h++;
                 }
 
                 for (int dy = 0; dy < h; dy++) {
@@ -2371,7 +2495,7 @@ public final class VoxelGreedyMesher {
                 int secIdx = (meta >>> 20) & 0x1F;
                 int lcx = (meta >>> 25) & 0x3;
                 int lcz = (meta >>> 27) & 0x3;
-                int texLayer = tex & 0xFFF;
+                int texLayer = tex & 0x7FF;
                 int rough = (tex >>> 12) & 0xF;
 
                 int flags = packFlags(baseFlags, texLayer, rough, sky, blk);
@@ -2386,7 +2510,7 @@ public final class VoxelGreedyMesher {
 
                 if (!emitter.emitAoSideQuad(
                         faceX, zA, faceX, zB, yLo, yHi,
-                        lcx, lcz, secIdx, normalIdx, tint, ao4, flip, flags, 0)) {
+                        lcx, lcz, secIdx, normalIdx, tint, ao4, flip, flags, subDrop)) {
                     return false;
                 }
                 z += w - 1;
@@ -2515,6 +2639,8 @@ public final class VoxelGreedyMesher {
         private int[] roughness = new int[256 * 6];
         private int[] grassSide = new int[256];
         private int[] foliageFlags = new int[256];
+        private int[] subDrops = new int[256];
+        private int[] cutoutCrossFlags = new int[256];
         private final Int2IntOpenHashMap tintCache = new Int2IntOpenHashMap(256);
 
         TileMaterialCache() {
@@ -2537,11 +2663,15 @@ public final class VoxelGreedyMesher {
                 int cap = Math.max(blockCount, grassSide.length * 2);
                 grassSide = new int[cap];
                 foliageFlags = new int[cap];
+                subDrops = new int[cap];
+                cutoutCrossFlags = new int[cap];
             }
             Arrays.fill(texLayers, 0, slots, -1);
             Arrays.fill(roughness, 0, slots, -1);
             Arrays.fill(grassSide, 0, blockCount, -1);
             Arrays.fill(foliageFlags, 0, blockCount, -1);
+            Arrays.fill(subDrops, 0, blockCount, -1);
+            Arrays.fill(cutoutCrossFlags, 0, blockCount, -1);
             tintCache.clear();
         }
 
@@ -2597,6 +2727,26 @@ public final class VoxelGreedyMesher {
             return cached == 1;
         }
 
+        int subBlockDrop(int blockId) {
+            int b = (blockId >= 0 && blockId < blockKeys.length) ? blockId : 0;
+            int cached = subDrops[b];
+            if (cached < 0) {
+                cached = clampInt(resolver.resolveSubBlockDrop(blockKeys[b]), 0, 14);
+                subDrops[b] = cached;
+            }
+            return cached;
+        }
+
+        boolean cutoutCross(int blockId) {
+            int b = (blockId >= 0 && blockId < blockKeys.length) ? blockId : 0;
+            int cached = cutoutCrossFlags[b];
+            if (cached < 0) {
+                cached = resolver.isCutoutCross(blockKeys[b]) ? 1 : 0;
+                cutoutCrossFlags[b] = cached;
+            }
+            return cached == 1;
+        }
+
         int tint(int blockId, int biomeId, boolean isWater, int normalIdx) {
             int b = (blockId >= 0 && blockId < blockKeys.length) ? blockId : 0;
             int bio = (biomeId >= 0 && biomeId < biomeKeys.length) ? biomeId : 0;
@@ -2623,8 +2773,11 @@ public final class VoxelGreedyMesher {
         int[] tint = new int[4096];
         boolean metaDirty;
         boolean hasAnyWater;
+        boolean hasAnyCutout;
 
         long[] opaqueBits = new long[4096];
+        long[] solidOccluderBits = new long[4096];
+        long[] cutoutBits = new long[4096];
         long[] visX = new long[4096];
         long[] visXRowMask = new long[512];
         long[] waterBits = new long[4096];
@@ -2665,6 +2818,20 @@ public final class VoxelGreedyMesher {
                 opaqueBits = new long[Math.max(needed, opaqueBits.length * 2)];
             }
             return opaqueBits;
+        }
+
+        long[] ensureSolidOccluderBits(int needed) {
+            if (solidOccluderBits.length < needed) {
+                solidOccluderBits = new long[Math.max(needed, solidOccluderBits.length * 2)];
+            }
+            return solidOccluderBits;
+        }
+
+        long[] ensureCutoutBits(int needed) {
+            if (cutoutBits.length < needed) {
+                cutoutBits = new long[Math.max(needed, cutoutBits.length * 2)];
+            }
+            return cutoutBits;
         }
 
         long[] ensureVisX(int needed) {
@@ -2825,6 +2992,20 @@ public final class VoxelGreedyMesher {
                     rgb24, 0, false, flags, waterDropSub);
         }
 
+        private boolean emitCrossPair(
+                int x, int worldY, int z, int stride,
+                int lcx, int lcz, int secIdx, int rgb24, int flags, int subDrop) {
+            if (qOut.remaining() < QUAD_STRIDE_BYTES * 2
+                    || (iOut != null && iOut.remaining() < 12 * Integer.BYTES)) {
+                return false;
+            }
+            if (worldY < minWorldY) minWorldY = worldY;
+            if (worldY + stride > maxWorldY) maxWorldY = worldY + stride;
+            putQuadDescriptor(x, worldY, z, stride, stride, lcx, lcz, secIdx, NORMAL_CROSS_A, rgb24, 0, false, flags, subDrop);
+            putQuadDescriptor(x, worldY, z, stride, stride, lcx, lcz, secIdx, NORMAL_CROSS_B, rgb24, 0, false, flags, subDrop);
+            return true;
+        }
+
         /**
          * Emits one 16-byte {@code uvec4} quad descriptor (4 bytes/vertex, 16-byte GPU cache-line aligned):
          * <ul>
@@ -2878,11 +3059,11 @@ public final class VoxelGreedyMesher {
         }
 
         private MeshResult successResult(
-                int opaqueIndexCount, int solidHorizonY, int[] opaqueDirQuads, int[] waterDirQuads) {
+                int opaqueIndexCount, int cutoutIndexCount, int solidHorizonY, int[] opaqueDirQuads, int[] waterDirQuads) {
             int minY = (minWorldY <= maxWorldY) ? minWorldY : minBuildHeight;
             int maxY = (minWorldY <= maxWorldY) ? maxWorldY : minBuildHeight;
             return new MeshResult(
-                    vertexCount, indexCount, opaqueIndexCount, false,
+                    vertexCount, indexCount, opaqueIndexCount, cutoutIndexCount, false,
                     minY, maxY, solidHorizonY, opaqueDirQuads, waterDirQuads);
         }
 

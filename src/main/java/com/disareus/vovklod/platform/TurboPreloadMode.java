@@ -1,23 +1,129 @@
 package com.disareus.vovklod.platform;
 
 /**
- * Background LOD preloading modes modeled after Turbo Distant Horizons.
+ * Background LOD preloading intensity presets.
+ *
+ * <p>Disabled ({@link #OFF}) by default so VovKLod behaves like Voxy — caching 100% authentic visited chunks
+ * with zero background CPU/TPS overhead until the player explicitly opts into Turbo preloading.
  */
 public enum TurboPreloadMode {
     /**
-     * Only captures chunks loaded by vanilla/player movement.
+     * Disabled (default): only captures real chunks loaded by player movement.
      */
-    OFF,
+    OFF(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     /**
-     * Ultra-fast multi-threaded off-server noise/biome tile synthesis ({@code ~0 ms} server MSPT).
+     * Minimal CPU/TPS footprint: off-server noise + real SurfaceRules + targeted surface-structure hunter (villages/castles/ships).
      */
-    TURBO,
+    LOW(2, 0, 24, 56, 96, 160, 48, 0, 80, 1, 4),
     /**
-     * Fills the entire horizon in seconds with {@link #TURBO}, then progressively refines nearby rings via {@code FEATURES}.
+     * Balanced speed and block accuracy: high-res off-server SurfaceRules + surface-structure hunter + nearby ChunkStatus.FEATURES upgrades.
      */
-    HYBRID,
+    MEDIUM(4, 24, 44, 72, 128, Integer.MAX_VALUE, 64, 72, 112, 2, 3),
     /**
-     * Full server {@code ChunkStatus.FEATURES} pre-generation (slower, preserves all trees and structures).
+     * High fidelity and throughput: dense anchor grid + wide surface-structure hunter + active ChunkStatus.FEATURES upgrading.
      */
-    FEATURES
+    HIGH(6, 36, 64, 96, 160, Integer.MAX_VALUE, 84, 112, 144, 3, 2),
+    /**
+     * Maximum Voxy-grade horizon fidelity: ultra-dense anchors + full-radius progressive ChunkStatus.FEATURES &amp; structure upgrading.
+     */
+    EXTREME(8, 52, 88, 128, 224, Integer.MAX_VALUE, 112, Integer.MAX_VALUE, 192, 4, 1);
+
+    private final int maxNoiseBatches;
+    private final int anchor4RadiusChunks;
+    private final int anchor8Fill1RadiusChunks;
+    private final int anchor8Fill2RadiusChunks;
+    private final int anchor16Fill2RadiusChunks;
+    private final int anchor16Fill4RadiusChunks;
+    private final int fastFarModeMinChunks;
+    private final int featuresMaxRadiusChunks;
+    private final int structureHuntMaxRadiusChunks;
+    private final int maxServerFeatureJobs;
+    private final int featureDispatchIntervalTicks;
+
+    TurboPreloadMode(
+            int maxNoiseBatches,
+            int anchor4RadiusChunks,
+            int anchor8Fill1RadiusChunks,
+            int anchor8Fill2RadiusChunks,
+            int anchor16Fill2RadiusChunks,
+            int anchor16Fill4RadiusChunks,
+            int fastFarModeMinChunks,
+            int featuresMaxRadiusChunks,
+            int structureHuntMaxRadiusChunks,
+            int maxServerFeatureJobs,
+            int featureDispatchIntervalTicks) {
+        this.maxNoiseBatches = maxNoiseBatches;
+        this.anchor4RadiusChunks = anchor4RadiusChunks;
+        this.anchor8Fill1RadiusChunks = anchor8Fill1RadiusChunks;
+        this.anchor8Fill2RadiusChunks = anchor8Fill2RadiusChunks;
+        this.anchor16Fill2RadiusChunks = anchor16Fill2RadiusChunks;
+        this.anchor16Fill4RadiusChunks = anchor16Fill4RadiusChunks;
+        this.fastFarModeMinChunks = fastFarModeMinChunks;
+        this.featuresMaxRadiusChunks = featuresMaxRadiusChunks;
+        this.structureHuntMaxRadiusChunks = structureHuntMaxRadiusChunks;
+        this.maxServerFeatureJobs = maxServerFeatureJobs;
+        this.featureDispatchIntervalTicks = featureDispatchIntervalTicks;
+    }
+
+    public boolean isEnabled() {
+        return this != OFF;
+    }
+
+    public int maxNoiseBatches() {
+        return maxNoiseBatches;
+    }
+
+    public boolean usesServerFeatures() {
+        return featuresMaxRadiusChunks > 0 && maxServerFeatureJobs > 0;
+    }
+
+    public boolean usesStructureHunt() {
+        return structureHuntMaxRadiusChunks > 0 && maxServerFeatureJobs > 0;
+    }
+
+    public int featuresMaxRadiusChunks() {
+        return featuresMaxRadiusChunks;
+    }
+
+    public int structureHuntMaxRadiusChunks() {
+        return structureHuntMaxRadiusChunks;
+    }
+
+    public int maxServerFeatureJobs() {
+        return maxServerFeatureJobs;
+    }
+
+    public int featureDispatchIntervalTicks() {
+        return featureDispatchIntervalTicks;
+    }
+
+    public boolean useFastFarMode(int tileDistChunks) {
+        return fastFarModeMinChunks > 0 && tileDistChunks >= fastFarModeMinChunks;
+    }
+
+    public int selectAnchorStep(int tileDistChunks) {
+        if (anchor4RadiusChunks > 0 && tileDistChunks <= anchor4RadiusChunks) {
+            return 4;
+        }
+        if (tileDistChunks <= anchor8Fill2RadiusChunks) {
+            return 8;
+        }
+        return 16;
+    }
+
+    public int selectFillStep(int tileDistChunks) {
+        if (anchor4RadiusChunks > 0 && tileDistChunks <= anchor4RadiusChunks) {
+            return 1;
+        }
+        if (tileDistChunks <= anchor8Fill1RadiusChunks) {
+            return 1;
+        }
+        if (tileDistChunks <= anchor16Fill2RadiusChunks) {
+            return 2;
+        }
+        if (tileDistChunks <= anchor16Fill4RadiusChunks) {
+            return 4;
+        }
+        return 4;
+    }
 }

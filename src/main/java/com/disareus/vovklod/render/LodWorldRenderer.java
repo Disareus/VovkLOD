@@ -112,6 +112,9 @@ public final class LodWorldRenderer implements AutoCloseable {
     private int[] arenaOpaqueCmdOff = new int[16];
     private int[] arenaOpaqueMetaOff = new int[16];
     private int[] arenaOpaqueDrawCount = new int[16];
+    private int[] arenaCutoutCmdOff = new int[16];
+    private int[] arenaCutoutMetaOff = new int[16];
+    private int[] arenaCutoutDrawCount = new int[16];
     private int[] arenaWaterCmdOff = new int[16];
     private int[] arenaWaterMetaOff = new int[16];
     private int[] arenaWaterDrawCount = new int[16];
@@ -132,10 +135,10 @@ public final class LodWorldRenderer implements AutoCloseable {
     private boolean closed;
     private LodTileMeshCoordinator boundCoordinator;
     private final ArrayList<TileArenaCache.TileArenaEntry> ringSurvivors = new ArrayList<>(64);
-    private final LodTileMeshCoordinator.HorizonUploadTryConsumer uploadTileCallback =
-            (tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, meshMinY, meshMaxY, solidHorizonY, opaqueDirs, waterDirs) ->
+    private final LodTileMeshCoordinator.CutoutHorizonUploadTryConsumer uploadTileCallback =
+            (tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, cutoutIdxCount, meshMinY, meshMaxY, solidHorizonY, opaqueDirs, waterDirs) ->
                     arenaCache.uploadTile(
-                            tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount,
+                            tx, tz, stride, qBuf, iBuf, idxCount, opaqueIdxCount, cutoutIdxCount,
                             meshMinY, meshMaxY, solidHorizonY, opaqueDirs, waterDirs) != null;
 
     public int debugOverlayMode() {
@@ -274,6 +277,10 @@ public final class LodWorldRenderer implements AutoCloseable {
         lodViewProjMat.set(lodProjMat).mul(modelViewMat);
         lodFrustumInt.set(lodViewProjMat);
 
+        // Screen-space projected pixel scale (Voxy-style SSE metric): keeps crisp 1x1/2x2 blocks on 1440p/4K & zoomed FOV
+        float sseScale = clamp((mainTarget.viewHeight * Math.abs(lodProjMat.m11())) / (1080.0f * 1.428f), 0.70f, 2.50f);
+        coordinator.setScreenSpaceScale(sseScale);
+
         int tileRadius = Math.floorDiv(lodRenderDistanceChunks + VoxelGreedyMesher.TILE_CHUNK_SIDE - 1, VoxelGreedyMesher.TILE_CHUNK_SIDE);
         int camTileX = Math.floorDiv(camChunkX, VoxelGreedyMesher.TILE_CHUNK_SIDE);
         int camTileZ = Math.floorDiv(camChunkZ, VoxelGreedyMesher.TILE_CHUNK_SIDE);
@@ -282,9 +289,9 @@ public final class LodWorldRenderer implements AutoCloseable {
         scheduleTiles360(coordinator, camChunkX, camChunkZ, camTileX, camTileZ, tileRadius, lodRenderDistanceChunks, minBuildHeight);
 
         // Frame-1 GPU Blast: stream pre-meshed startup horizon tiles straight into VRAM at 128 tiles/frame!
-        coordinator.drainPrebuiltUploadsHorizon(
+        coordinator.drainPrebuiltUploadsCutout(
                 LodTileMeshCoordinator.STARTUP_PREBUILT_BLAST_PER_FRAME, uploadTileCallback);
-        coordinator.drainCompletedUploadsHorizon(
+        coordinator.drainCompletedUploadsCutout(
                 coordinator.activeMaxUploadsPerFrame(), uploadTileCallback);
 
         // Zero-allocation tight-AABB frustum culling + O(N) view-space Z front-to-back bucketing (exact diagonal depth order!)
@@ -362,6 +369,7 @@ public final class LodWorldRenderer implements AutoCloseable {
         for (int i = 0, n = arenas.size(); i < n; i++) {
             TileArenaCache.ArenaBucket bucket = arenas.get(i);
             bucket.visiblePass().clear();
+            bucket.cutoutPass().clear();
             bucket.waterPass().clear();
         }
         // Auto-disable screen-space horizon culling if camera is rolled/tilted (e.g. Do a Barrel Roll) or looking steeply up/down
@@ -371,6 +379,7 @@ public final class LodWorldRenderer implements AutoCloseable {
         }
         int renderedTileCount = 0;
         boolean anyOpaque = false;
+        boolean anyCutout = false;
         boolean anyWater = false;
         for (int r = minUsedBucket; r <= maxUsedBucket; r++) {
             ArrayList<TileArenaCache.TileArenaEntry> ring = distBuckets[r];
@@ -394,7 +403,11 @@ public final class LodWorldRenderer implements AutoCloseable {
                     bucket.visiblePass().add(entry);
                     anyOpaque = true;
                 }
-                if (entry.indexCount > entry.opaqueIndexCount) {
+                if (entry.cutoutIndexCount > 0) {
+                    bucket.cutoutPass().add(entry);
+                    anyCutout = true;
+                }
+                if (entry.indexCount > entry.opaqueIndexCount + entry.cutoutIndexCount) {
                     bucket.waterPass().add(entry);
                     anyWater = true;
                 }
@@ -652,6 +665,47 @@ public final class LodWorldRenderer implements AutoCloseable {
                     }
                 }
 
+                // Pass 1.5: Alpha-cutout 2-quad crossed grass, flowers, ferns, crops & bushes (double-sided, depth-tested against Pass 1!)
+                if (anyCutout) {
+                    GL11.glDisable(GL11.GL_BLEND);
+                    GL11.glDisable(GL11.GL_CULL_FACE);
+                    LodShaderProgram.Variant cutoutVar = shaderProgram.variant(false, true, irisActive);
+                    cutoutVar.use();
+                    uploadSharedUniforms(
+                            cutoutVar, matBuf, minBuildHeight, readinessOriginX, readinessOriginZ,
+                            maxMaskR2, maxMaskBlocks2, immediateMaskEnabled,
+                            tintR, tintG, tintB, sunDirX, sunDirY, sunDirZ,
+                            weatherDim, dayFactor, nightFactor, sunContrast,
+                            fogColor[0], fogColor[1], fogColor[2], effectiveFogAlpha,
+                            fogStart, invFogRange, aerialStart, aerialEnd,
+                            detailScale, gradScale, stormDesat, weatherMistScale,
+                            irisActive, invVpW, invVpH, irisExposure, irisSunR, irisSunG, irisSunB);
+
+                    for (int i = 0, n = arenas.size(); i < n; i++) {
+                        TileArenaCache.ArenaBucket bucket = arenas.get(i);
+                        if (useMdi) {
+                            int drawCount = arenaCutoutDrawCount[i];
+                            if (drawCount <= 0) {
+                                continue;
+                            }
+                            GL30.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, bucket.quadBuffer());
+                            GL30.glBindBufferRange(
+                                    GL43.GL_SHADER_STORAGE_BUFFER, 0, activeMetaSsbo,
+                                    arenaCutoutMetaOff[i], (long) drawCount * TILE_META_BYTES);
+                            GL43.glMultiDrawArraysIndirect(
+                                    GL11.GL_TRIANGLES, arenaCutoutCmdOff[i], drawCount, INDIRECT_CMD_BYTES);
+                            draws++;
+                        } else {
+                            List<TileArenaCache.TileArenaEntry> list = bucket.cutoutPass();
+                            if (list.isEmpty()) {
+                                continue;
+                            }
+                            draws += drawArenaCutoutFallback(cutoutVar, bucket, list, camPos);
+                        }
+                    }
+                    GL11.glEnable(GL11.GL_CULL_FACE);
+                }
+
                 // Pass 2: Translucent water over rendered seafloors (specialized water shader variant!)
                 if (anyWater) {
                     GL11.glEnable(GL11.GL_BLEND);
@@ -783,6 +837,9 @@ public final class LodWorldRenderer implements AutoCloseable {
             arenaOpaqueCmdOff = new int[newLen];
             arenaOpaqueMetaOff = new int[newLen];
             arenaOpaqueDrawCount = new int[newLen];
+            arenaCutoutCmdOff = new int[newLen];
+            arenaCutoutMetaOff = new int[newLen];
+            arenaCutoutDrawCount = new int[newLen];
             arenaWaterCmdOff = new int[newLen];
             arenaWaterMetaOff = new int[newLen];
             arenaWaterDrawCount = new int[newLen];
@@ -797,6 +854,7 @@ public final class LodWorldRenderer implements AutoCloseable {
         for (int i = 0; i < arenaCount; i++) {
             TileArenaCache.ArenaBucket b = arenas.get(i);
             arenaOpaqueDrawCount[i] = 0;
+            arenaCutoutDrawCount[i] = 0;
             arenaWaterDrawCount[i] = 0;
             int opqDraws = b.visiblePass().isEmpty() ? 0 : countSliceDraws(b.visiblePass(), false, camX, camY, camZ);
             if (opqDraws > 0) {
@@ -806,6 +864,15 @@ public final class LodWorldRenderer implements AutoCloseable {
                 arenaOpaqueDrawCount[i] = opqDraws;
                 totalCmdBytes += opqDraws * INDIRECT_CMD_BYTES;
                 totalMetaBytes += opqDraws * TILE_META_BYTES;
+            }
+            int cutDraws = b.cutoutPass().size();
+            if (cutDraws > 0) {
+                totalMetaBytes = alignUp(totalMetaBytes, align);
+                arenaCutoutCmdOff[i] = totalCmdBytes;
+                arenaCutoutMetaOff[i] = totalMetaBytes;
+                arenaCutoutDrawCount[i] = cutDraws;
+                totalCmdBytes += cutDraws * INDIRECT_CMD_BYTES;
+                totalMetaBytes += cutDraws * TILE_META_BYTES;
             }
             int watDraws = b.waterPass().isEmpty() ? 0 : countSliceDraws(b.waterPass(), true, camX, camY, camZ);
             if (watDraws > 0) {
@@ -832,6 +899,12 @@ public final class LodWorldRenderer implements AutoCloseable {
                         b.visiblePass(), false, camX, camY, camZ,
                         cmdBaseAddr + arenaOpaqueCmdOff[i],
                         metaBaseAddr + arenaOpaqueMetaOff[i]);
+            }
+            if (arenaCutoutDrawCount[i] > 0) {
+                writeMdiCutoutUnsafe(
+                        b.cutoutPass(), camX, camY, camZ,
+                        cmdBaseAddr + arenaCutoutCmdOff[i],
+                        metaBaseAddr + arenaCutoutMetaOff[i]);
             }
             if (arenaWaterDrawCount[i] > 0) {
                 writeMdiSliceUnsafe(
@@ -913,6 +986,28 @@ public final class LodWorldRenderer implements AutoCloseable {
         return totalDraws;
     }
 
+    private static void writeMdiCutoutUnsafe(
+            List<TileArenaCache.TileArenaEntry> entries,
+            double camX,
+            double camY,
+            double camZ,
+            long cmdPtr,
+            long metaPtr) {
+        float relY = (float) (-camY);
+        for (int i = 0, count = entries.size(); i < count; i++) {
+            TileArenaCache.TileArenaEntry e = entries.get(i);
+            int baseQuad = e.baseQuad + e.opaqueQuadCount;
+            float relX = (float) ((e.tileX * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camX);
+            float relZ = (float) ((e.tileZ * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camZ);
+            int tileChunkX = e.tileX * VoxelGreedyMesher.TILE_CHUNK_SIDE;
+            int tileChunkZ = e.tileZ * VoxelGreedyMesher.TILE_CHUNK_SIDE;
+            int mayMaskInt = e.mayBeMasked ? 1 : 0;
+            writeSingleMdiCmd(cmdPtr, metaPtr, e.cutoutIndexCount, baseQuad * 6, relX, relY, relZ, tileChunkX, tileChunkZ, mayMaskInt);
+            cmdPtr += INDIRECT_CMD_BYTES;
+            metaPtr += TILE_META_BYTES;
+        }
+    }
+
     private static void writeMdiSliceUnsafe(
             List<TileArenaCache.TileArenaEntry> entries,
             boolean waterPass,
@@ -924,7 +1019,7 @@ public final class LodWorldRenderer implements AutoCloseable {
         float relY = (float) (-camY);
         for (int i = 0, count = entries.size(); i < count; i++) {
             TileArenaCache.TileArenaEntry e = entries.get(i);
-            int baseQuad = waterPass ? (e.baseQuad + e.opaqueQuadCount) : e.baseQuad;
+            int baseQuad = waterPass ? (e.baseQuad + e.opaqueQuadCount + e.cutoutQuadCount) : e.baseQuad;
             float relX = (float) ((e.tileX * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camX);
             float relZ = (float) ((e.tileZ * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camZ);
             int tileChunkX = e.tileX * VoxelGreedyMesher.TILE_CHUNK_SIDE;
@@ -933,7 +1028,7 @@ public final class LodWorldRenderer implements AutoCloseable {
 
             int[] dirQuads = waterPass ? e.waterDirQuads : e.opaqueDirQuads;
             if (dirQuads == null) {
-                int vertCount = waterPass ? (e.indexCount - e.opaqueIndexCount) : e.opaqueIndexCount;
+                int vertCount = waterPass ? (e.indexCount - e.opaqueIndexCount - e.cutoutIndexCount) : e.opaqueIndexCount;
                 writeSingleMdiCmd(cmdPtr, metaPtr, vertCount, baseQuad * 6, relX, relY, relZ, tileChunkX, tileChunkZ, mayMaskInt);
                 cmdPtr += INDIRECT_CMD_BYTES;
                 metaPtr += TILE_META_BYTES;
@@ -1002,6 +1097,36 @@ public final class LodWorldRenderer implements AutoCloseable {
         MemoryUtil.memPutInt(metaPtr + 28L, 0);
     }
 
+    private int drawArenaCutoutFallback(
+            LodShaderProgram.Variant var,
+            TileArenaCache.ArenaBucket bucket,
+            List<TileArenaCache.TileArenaEntry> entries,
+            Vec3 camPos) {
+        int count = entries.size();
+        int draws = 0;
+        GL13.glActiveTexture(GL13.GL_TEXTURE4);
+        GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, bucket.quadTexBuffer());
+        double camX = camPos.x;
+        double camY = camPos.y;
+        double camZ = camPos.z;
+        float relY = (float) (-camY);
+        for (int i = 0; i < count; i++) {
+            TileArenaCache.TileArenaEntry e = entries.get(i);
+            int baseQuad = e.baseQuad + e.opaqueQuadCount;
+            float relX = (float) ((e.tileX * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camX);
+            float relZ = (float) ((e.tileZ * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camZ);
+            GL20.glUniform3f(var.uTileRelOrigin, relX, relY, relZ);
+            GL20.glUniform3i(
+                    var.uTileChunkOrigin,
+                    e.tileX * VoxelGreedyMesher.TILE_CHUNK_SIDE,
+                    e.tileZ * VoxelGreedyMesher.TILE_CHUNK_SIDE,
+                    e.mayBeMasked ? 1 : 0);
+            GL11.glDrawArrays(GL11.GL_TRIANGLES, baseQuad * 6, e.cutoutIndexCount);
+            draws++;
+        }
+        return draws;
+    }
+
     private int drawArenaPassFallback(
             LodShaderProgram.Variant var,
             TileArenaCache.ArenaBucket bucket,
@@ -1018,13 +1143,13 @@ public final class LodWorldRenderer implements AutoCloseable {
         float relY = (float) (-camY);
         for (int i = 0; i < count; i++) {
             TileArenaCache.TileArenaEntry e = entries.get(i);
-            int baseQuad = waterPass ? (e.baseQuad + e.opaqueQuadCount) : e.baseQuad;
+            int baseQuad = waterPass ? (e.baseQuad + e.opaqueQuadCount + e.cutoutQuadCount) : e.baseQuad;
             float relX = (float) ((e.tileX * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camX);
             float relZ = (float) ((e.tileZ * (double) VoxelGreedyMesher.TILE_BLOCK_SIDE) - camZ);
             int[] dirQuads = waterPass ? e.waterDirQuads : e.opaqueDirQuads;
 
             if (dirQuads == null) {
-                int vertCount = waterPass ? (e.indexCount - e.opaqueIndexCount) : e.opaqueIndexCount;
+                int vertCount = waterPass ? (e.indexCount - e.opaqueIndexCount - e.cutoutIndexCount) : e.opaqueIndexCount;
                 GL20.glUniform3f(var.uTileRelOrigin, relX, relY, relZ);
                 GL20.glUniform3i(
                         var.uTileChunkOrigin,

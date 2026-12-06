@@ -60,6 +60,7 @@ flat out vec3 v_QuadLight;
 flat out float v_NightGlowBase;
 flat out float v_DebugMasked;
 flat out int v_TexLayer;
+flat out float v_VoxelScale;
 
 const vec3 NORMALS[6] = vec3[6](
     vec3(0.0, 1.0, 0.0),
@@ -142,7 +143,9 @@ void main() {
         }
     }
 
-    int normalIdx = min(int((w0 >> 28u) & 7u), 5);
+    int rawNormalIdx = int((w0 >> 28u) & 7u);
+    bool isCrossQuad = (rawNormalIdx >= 6);
+    int normalIdx = min(rawNormalIdx, 5);
     bool aoFlip = (w0 & 0x80000000u) != 0u;
     int cornerIdx = TRI_CORNER[(aoFlip ? 6 : 0) + int(triVert)];
 
@@ -156,7 +159,24 @@ void main() {
     float posX = anchorX;
     float posZ = anchorZ;
     float worldY = anchorY;
-    if (normalIdx == 0) {
+    vec2 crossUv = vec2(0.0);
+    if (rawNormalIdx == 6) {
+        // Diagonal cross plane A: (0,0) -> (spanU, spanU)
+        bool rightSide = (cornerIdx >= 2);
+        bool topSide = (cornerIdx == 0 || cornerIdx == 3);
+        posX += rightSide ? spanU : 0.0;
+        posZ += rightSide ? spanU : 0.0;
+        worldY += topSide ? max(0.125, spanV - waterDrop) : 0.0;
+        crossUv = vec2(rightSide ? 1.0 : 0.0, topSide ? 0.0 : 1.0);
+    } else if (rawNormalIdx == 7) {
+        // Diagonal cross plane B: (spanU, 0) -> (0, spanU)
+        bool rightSide = (cornerIdx >= 2);
+        bool topSide = (cornerIdx == 0 || cornerIdx == 3);
+        posX += rightSide ? 0.0 : spanU;
+        posZ += rightSide ? spanU : 0.0;
+        worldY += topSide ? max(0.125, spanV - waterDrop) : 0.0;
+        crossUv = vec2(rightSide ? 1.0 : 0.0, topSide ? 0.0 : 1.0);
+    } else if (normalIdx == 0) {
         posX += (cornerIdx >= 2) ? spanU : 0.0;
         posZ += (cornerIdx == 1 || cornerIdx == 2) ? spanV : 0.0;
         worldY -= waterDrop;
@@ -187,9 +207,10 @@ void main() {
             float(w1 & 255u)) * (1.0 / 255.0);
     uint aoLevel = (w1 >> (24u + uint(cornerIdx) * 2u)) & 3u;
     float rawAo = AO_CURVE[aoLevel];
-    // Full crisp native AO on 1x1 blocks; progressively soften on coarse strides so distant hills never show dark Lego grid edges!
+    // Preserve crisp Voxy-grade 3D AO depth across LOD0..LOD3 so distant mountains & cliffs keep sharp block relief
     uint strideLog2 = (w3 >> 19u) & 7u;
-    float aoStrength = (strideLog2 == 0u) ? 1.0 : ((strideLog2 == 1u) ? 0.65 : 0.30);
+    v_VoxelScale = float(1u << strideLog2);
+    float aoStrength = (strideLog2 == 0u) ? 1.0 : ((strideLog2 == 1u) ? 0.88 : ((strideLog2 == 2u) ? 0.72 : 0.56));
     float vertAo = mix(1.0, rawAo, aoStrength);
 
     v_Color = rgbColor;
@@ -210,7 +231,9 @@ void main() {
     vec3 totalLight = clamp(skyContrib + blockContrib * (1.0 - skyContrib * 0.58), 0.0, 1.18);
     v_NightGlowBase = smoothstep(0.18, 0.92, blockLight) * nightFactor;
 
-    if (normalIdx <= 1) {
+    if (isCrossQuad) {
+        v_FaceUv = crossUv;
+    } else if (normalIdx <= 1) {
         v_FaceUv = vec2(posX, posZ);
     } else if (normalIdx <= 3) {
         v_FaceUv = vec2(posX, -worldY);
@@ -243,21 +266,21 @@ void main() {
     float isGrassSide = ((w2 & 0x40000000u) != 0u) ? 1.0 : 0.0;
     float isFoliage = ((w2 & 0x80000000u) != 0u) ? 1.0 : 0.0;
     float roughness = float((w2 >> 16u) & 15u) * (1.0 / 15.0);
-    v_OpaqueFlags = vec3(isGrassSide, 0.025 + 0.028 * roughness, isFoliage);
+    v_OpaqueFlags = vec3(isGrassSide, 0.040 + 0.042 * roughness, isFoliage);
 
-    float faceShade = FACE_SHADES[normalIdx];
+    float faceShade = isCrossQuad ? 0.94 : FACE_SHADES[normalIdx];
     // Slightly soften harsh shadow-side contrast on foliage so tree canopies look airy like Fancy Minecraft leaves
-    if (isFoliage > 0.5) {
+    if (isFoliage > 0.5 && !isCrossQuad) {
         faceShade = mix(faceShade, 0.88, 0.22);
     }
-    float sunDot = dot(NORMALS[normalIdx], u_SunDir);
+    float sunDot = isCrossQuad ? max(0.55, u_SunDir.y) : dot(NORMALS[normalIdx], u_SunDir);
     float sunContrast = u_LightingParams.w;
     v_SunCatch = (0.35 + 0.65 * max(sunDot, 0.0)) * dayFactor * sunContrast;
 
     // Only fetch mip-4 average on provoking vertices (triVert 2 & 5) when fragment shader actually blends/uses v_TexAvg!
-    // Eliminates ~85-95% of vertex-shader texture fetches on near terrain and non-provoking corners.
+    // Matches fragment blendOut at 1400..1800m (1320^2 = 1742400.0), skipping vertex texture fetches on near/mid terrain.
     bool needFarAvg = (triVert == 2u || triVert == 5u)
-            && (u_RenderParams.x < 0.999 || dot(relPos, relPos) > 193600.0);
+            && (u_RenderParams.x < 0.999 || dot(relPos, relPos) > 1742400.0);
     vec4 texAvg = vec4(1.0);
     if (needFarAvg) {
         int maxLayer = max(0, int(u_MaskParams.w));
@@ -270,7 +293,7 @@ void main() {
 #if VOVKLOD_IRIS
     float directSun = max(sunDot, 0.0) * sunContrast * dayFactor;
     v_DirectSunFactor = clamp(0.32 + directSun * 0.68, 0.0, 1.0);
-    vec3 quadLight = totalLight * (mix(faceShade, 1.0, 0.18) * u_IrisExposure);
+    vec3 quadLight = totalLight * (mix(faceShade, 1.0, 0.08) * u_IrisExposure);
     v_QuadLight = quadLight;
     v_FarBase = farAlbedo * quadLight;
 #else
