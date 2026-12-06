@@ -66,6 +66,10 @@ public final class ChunkReadinessTracker {
         return sectionsCount;
     }
 
+    public int fullSectionMask() {
+        return fullSectionMask;
+    }
+
     public int maskedRdChunks() {
         return maskedRdChunks;
     }

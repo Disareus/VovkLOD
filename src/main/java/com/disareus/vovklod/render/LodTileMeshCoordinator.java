@@ -7,7 +7,7 @@ import com.disareus.vovklod.core.mesh.VoxelGreedyMesher;
 import com.disareus.vovklod.core.model.CanonicalPalette;
 import com.disareus.vovklod.core.model.VoxelChunkSnapshot;
 import com.disareus.vovklod.render.memory.DirectStagingPool;
-import com.disareus.vovklod.render.memory.TileVramCache;
+import com.disareus.vovklod.render.memory.TileArenaCache;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -273,7 +273,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
     }
 
     public TileState getTileState(int tileX, int tileZ) {
-        TileRecord rec = tiles.get(TileVramCache.packTileKey(tileX, tileZ));
+        TileRecord rec = tiles.get(TileArenaCache.packTileKey(tileX, tileZ));
         return rec != null ? rec.state() : TileState.UNLOADED;
     }
 
@@ -306,7 +306,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             if (mesh == null || mesh.vertexBytes() == null || mesh.vertexBytes().length == 0 || mesh.indexCount() <= 0) {
                 continue;
             }
-            long key = TileVramCache.packTileKey(mesh.tileX(), mesh.tileZ());
+            long key = TileArenaCache.packTileKey(mesh.tileX(), mesh.tileZ());
             TileRecord rec = tiles.computeIfAbsent(key, k -> new TileRecord());
             synchronized (rec) {
                 if (rec.state == TileState.UNLOADED) {
@@ -472,7 +472,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
         }
         long invalidationEpoch = epoch.get();
         LodBlockQuality quality = qualitySupplier.get();
-        long key = TileVramCache.packTileKey(tileX, tileZ);
+        long key = TileArenaCache.packTileKey(tileX, tileZ);
         TileRecord rec = tiles.get(key);
         if (dirtyOnly && (rec == null || rec.state() != TileState.DIRTY)) {
             return false;
@@ -536,7 +536,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
      * so newly generated Turbo tiles jump ahead of empty {@code UNLOADED} tiles in {@link #scheduleVisibleTiles}.
      */
     public void markTileBatchDirty(int tileX, int tileZ) {
-        long key = TileVramCache.packTileKey(tileX, tileZ);
+        long key = TileArenaCache.packTileKey(tileX, tileZ);
         TileRecord rec = tiles.computeIfAbsent(key, k -> new TileRecord());
         boolean enqueued;
         synchronized (rec) {
@@ -555,7 +555,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
     }
 
     public void markTileDirty(int tileX, int tileZ) {
-        long key = TileVramCache.packTileKey(tileX, tileZ);
+        long key = TileArenaCache.packTileKey(tileX, tileZ);
         TileRecord rec = tiles.get(key);
         if (rec == null) {
             return;
@@ -640,7 +640,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
      * Resets a VRAM-evicted tile back to {@link TileState#UNLOADED} so it rebuilds cleanly when looked at again.
      */
     public void markTileUnloaded(int tileX, int tileZ) {
-        TileRecord rec = tiles.get(TileVramCache.packTileKey(tileX, tileZ));
+        TileRecord rec = tiles.get(TileArenaCache.packTileKey(tileX, tileZ));
         if (rec != null) {
             synchronized (rec) {
                 if (rec.state == TileState.READY) {
@@ -689,7 +689,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
         List<TileCoord> dirtyCandidates = new ArrayList<>();
         List<TileCoord> otherCandidates = new ArrayList<>();
         for (TileCoord tc : visibleTiles) {
-            TileRecord rec = tiles.get(TileVramCache.packTileKey(tc.tileX(), tc.tileZ()));
+            TileRecord rec = tiles.get(TileArenaCache.packTileKey(tc.tileX(), tc.tileZ()));
             if (rec == null) {
                 otherCandidates.add(tc);
             } else {
@@ -724,7 +724,7 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             if (inFlightBuilds.get() >= MAX_IN_FLIGHT_BUILDS) {
                 break;
             }
-            long key = TileVramCache.packTileKey(tc.tileX(), tc.tileZ());
+            long key = TileArenaCache.packTileKey(tc.tileX(), tc.tileZ());
             TileRecord rec = tiles.computeIfAbsent(key, k -> new TileRecord());
             int nearestDist = VoxelGreedyMesher.nearestChunkChebyshevDistance(
                     camChunkX, camChunkZ, tc.tileX(), tc.tileZ());
@@ -990,6 +990,9 @@ public final class LodTileMeshCoordinator implements AutoCloseable {
             if (res.overflowed() || res.indexCount() == 0 || invalidationEpoch < epoch.get()
                     || isStale(rec, jobGeneration) || closed.get()) {
                 if (res.indexCount() == 0 && !res.overflowed()) {
+                    markReadyIfCurrent(rec, jobGeneration, effectiveStride);
+                } else if (res.overflowed() && effectiveStride >= 16) {
+                    // Pathological tile still overflows even at coarsest stride 16: avoid infinite re-queue spin loop
                     markReadyIfCurrent(rec, jobGeneration, effectiveStride);
                 } else {
                     resetDirtyIfCurrent(tileKey, rec, jobGeneration);

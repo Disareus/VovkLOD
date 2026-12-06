@@ -20,6 +20,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
+import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -143,10 +144,10 @@ public final class StartupLodPrewarmer {
      * 2x2 near-mid ridges, and 4x4/8x8 distant horizon so Frame 1 looks crisp AND finishes within the startup budget.
      */
     public static AnchorFillSteps selectStartupSteps(int tileDistChunks) {
-        if (tileDistChunks <= 28) {
+        if (tileDistChunks <= 36) {
             return new AnchorFillSteps(4, 1);
         }
-        if (tileDistChunks <= 64) {
+        if (tileDistChunks <= 72) {
             return new AnchorFillSteps(8, 2);
         }
         return new AnchorFillSteps(16, 2);
@@ -277,7 +278,7 @@ public final class StartupLodPrewarmer {
         AtomicInteger cursor = new AtomicInteger(0);
         for (int w = 0; w < workerCount; w++) {
             pool.execute(() -> {
-                ByteBuffer vertexBuf = ByteBuffer.allocateDirect(WORKER_VERTEX_BUF_BYTES).order(ByteOrder.nativeOrder());
+                ByteBuffer vertexBuf = MemoryUtil.memAlloc(WORKER_VERTEX_BUF_BYTES).order(ByteOrder.nativeOrder());
                 try {
                     runWorkerLoop(
                             spiral, cursor, job.stopRequested, deadlineNs,
@@ -289,6 +290,7 @@ public final class StartupLodPrewarmer {
                 } catch (Throwable t) {
                     LOGGER.warn("VovKLod startup pre-warm worker error: {}", t.toString());
                 } finally {
+                    MemoryUtil.memFree(vertexBuf);
                     FastDensityCompiler.clearCurrentThread();
                     VoxelSection.clearThreadScratch();
                     VoxelGreedyMesher.clearThreadScratch();

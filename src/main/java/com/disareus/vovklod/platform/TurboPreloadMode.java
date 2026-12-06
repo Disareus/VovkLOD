@@ -14,19 +14,19 @@ public enum TurboPreloadMode {
     /**
      * Minimal CPU/TPS footprint: off-server noise + real SurfaceRules + targeted surface-structure hunter (villages/castles/ships).
      */
-    LOW(2, 0, 24, 56, 96, 160, 48, 0, 80, 1, 4),
+    LOW(2, 16, 32, 64, 192, Integer.MAX_VALUE, 64, 0, 80, 1, 4),
     /**
      * Balanced speed and block accuracy: high-res off-server SurfaceRules + surface-structure hunter + nearby ChunkStatus.FEATURES upgrades.
      */
-    MEDIUM(4, 24, 44, 72, 128, Integer.MAX_VALUE, 64, 72, 112, 2, 3),
+    MEDIUM(4, 36, 56, 96, Integer.MAX_VALUE, Integer.MAX_VALUE, 96, 72, 112, 2, 3),
     /**
      * High fidelity and throughput: dense anchor grid + wide surface-structure hunter + active ChunkStatus.FEATURES upgrading.
      */
-    HIGH(6, 36, 64, 96, 160, Integer.MAX_VALUE, 84, 112, 144, 3, 2),
+    HIGH(6, 56, 84, 144, Integer.MAX_VALUE, Integer.MAX_VALUE, 144, 112, 144, 3, 2),
     /**
      * Maximum Voxy-grade horizon fidelity: ultra-dense anchors + full-radius progressive ChunkStatus.FEATURES &amp; structure upgrading.
      */
-    EXTREME(8, 52, 88, 128, 224, Integer.MAX_VALUE, 112, Integer.MAX_VALUE, 192, 4, 1);
+    EXTREME(8, 80, 112, 192, Integer.MAX_VALUE, Integer.MAX_VALUE, 192, Integer.MAX_VALUE, 192, 4, 1);
 
     private final int maxNoiseBatches;
     private final int anchor4RadiusChunks;

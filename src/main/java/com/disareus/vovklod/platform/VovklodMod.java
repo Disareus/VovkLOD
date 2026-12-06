@@ -107,9 +107,8 @@ public final class VovklodMod {
                 && serverLevel.dimension() == Level.OVERWORLD
                 && !serverLevel.getServer().isDedicatedServer()) {
             OverworldLodSession.beginStartupPrewarm(Minecraft.getInstance(), serverLevel);
-        } else if (event.getLevel() instanceof ClientLevel clientLevel
-                && clientLevel.dimension() == Level.OVERWORLD) {
-            OverworldLodSession.openForOverworld(Minecraft.getInstance(), clientLevel);
+        } else if (event.getLevel() instanceof ClientLevel clientLevel) {
+            OverworldLodSession.openForLevel(Minecraft.getInstance(), clientLevel);
         }
     }
 
@@ -126,9 +125,11 @@ public final class VovklodMod {
     }
 
     private static void onLevelUnload(LevelEvent.Unload event) {
-        if (event.getLevel() instanceof ClientLevel clientLevel
-                && clientLevel.dimension() == Level.OVERWORLD) {
-            OverworldLodSession.closeActive(false);
+        if (event.getLevel() instanceof ClientLevel clientLevel) {
+            OverworldLodSession session = OverworldLodSession.active();
+            if (session != null && clientLevel.dimension().equals(session.dimension())) {
+                OverworldLodSession.closeActive(false);
+            }
         }
     }
 
@@ -137,20 +138,18 @@ public final class VovklodMod {
     }
 
     private static void onChunkLoad(ChunkEvent.Load event) {
-        if (event.getLevel() instanceof ClientLevel clientLevel
-                && clientLevel.dimension() == Level.OVERWORLD) {
+        if (event.getLevel() instanceof ClientLevel clientLevel) {
             OverworldLodSession session = OverworldLodSession.active();
-            if (session != null) {
+            if (session != null && clientLevel.dimension().equals(session.dimension())) {
                 session.onChunkLoaded(event.getChunk().getPos().x, event.getChunk().getPos().z);
             }
         }
     }
 
     private static void onChunkUnload(ChunkEvent.Unload event) {
-        if (event.getLevel() instanceof ClientLevel clientLevel
-                && clientLevel.dimension() == Level.OVERWORLD) {
+        if (event.getLevel() instanceof ClientLevel clientLevel) {
             OverworldLodSession session = OverworldLodSession.active();
-            if (session != null) {
+            if (session != null && clientLevel.dimension().equals(session.dimension())) {
                 net.minecraft.world.level.chunk.LevelChunk lc =
                         (event.getChunk() instanceof net.minecraft.world.level.chunk.LevelChunk c) ? c : null;
                 session.onChunkUnloaded(clientLevel, lc, event.getChunk().getPos().x, event.getChunk().getPos().z);

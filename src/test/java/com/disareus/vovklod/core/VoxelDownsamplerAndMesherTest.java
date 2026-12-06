@@ -8,6 +8,7 @@ import com.disareus.vovklod.core.model.CanonicalPalette;
 import com.disareus.vovklod.core.model.VoxelChunkSnapshot;
 import com.disareus.vovklod.core.model.VoxelSection;
 import com.disareus.vovklod.producer.NoiseColumnLodGenerator;
+import com.disareus.vovklod.render.color.ClientColorLookup;
 import com.disareus.vovklod.render.gl.BlockTextureArray;
 import org.junit.jupiter.api.Test;
 
@@ -189,20 +190,22 @@ class VoxelDownsamplerAndMesherTest {
 
     @Test
     void enforcesLodBlockQualityStrideAndHysteresisBands() {
-        // LOW: (16, 56, 128, 256), HIGH: (52, 132, 256, 448)
+        // LOW: (20, 64, 160, 320), HIGH: (64, 176, 352, 512), ULTRA: (96, 256, 512, 512)
         assertEquals(1, VoxelGreedyMesher.selectStride(0, 0, LodBlockQuality.LOW));
-        assertEquals(2, VoxelGreedyMesher.selectStride(20, 0, LodBlockQuality.LOW));
+        assertEquals(2, VoxelGreedyMesher.selectStride(24, 0, LodBlockQuality.LOW));
         assertEquals(1, VoxelGreedyMesher.selectStride(0, 0, LodBlockQuality.HIGH));
-        assertEquals(1, VoxelGreedyMesher.selectStride(51, 0, LodBlockQuality.HIGH));
-        // Hysteresis keeps stride 1 until 52 + 4 = 56
-        assertEquals(1, VoxelGreedyMesher.selectStride(54, 1, LodBlockQuality.HIGH));
-        assertEquals(2, VoxelGreedyMesher.selectStride(56, 1, LodBlockQuality.HIGH));
-        assertEquals(2, VoxelGreedyMesher.selectStride(50, 2, LodBlockQuality.HIGH));
-        assertEquals(1, VoxelGreedyMesher.selectStride(47, 2, LodBlockQuality.HIGH));
-        assertEquals(8, VoxelGreedyMesher.selectStride(270, 0, LodBlockQuality.HIGH));
-        assertEquals(16, VoxelGreedyMesher.selectStride(460, 0, LodBlockQuality.HIGH));
+        assertEquals(1, VoxelGreedyMesher.selectStride(63, 0, LodBlockQuality.HIGH));
+        // Hysteresis keeps stride 1 until 64 + 4 = 68
+        assertEquals(1, VoxelGreedyMesher.selectStride(66, 1, LodBlockQuality.HIGH));
+        assertEquals(2, VoxelGreedyMesher.selectStride(68, 1, LodBlockQuality.HIGH));
+        assertEquals(2, VoxelGreedyMesher.selectStride(62, 2, LodBlockQuality.HIGH));
+        assertEquals(1, VoxelGreedyMesher.selectStride(59, 2, LodBlockQuality.HIGH));
+        assertEquals(8, VoxelGreedyMesher.selectStride(400, 0, LodBlockQuality.HIGH));
+        assertEquals(8, VoxelGreedyMesher.selectStride(511, 0, LodBlockQuality.HIGH));
+        assertEquals(16, VoxelGreedyMesher.selectStride(520, 0, LodBlockQuality.HIGH));
+        assertEquals(4, VoxelGreedyMesher.selectStride(511, 0, LodBlockQuality.ULTRA));
         // Screen-space scale (e.g. 1440p / zoom sseScale = 1.5) extends stride=1 proportionally!
-        assertEquals(1, LodBlockQuality.HIGH.selectStride(72, 0, 1.5f));
+        assertEquals(1, LodBlockQuality.HIGH.selectStride(90, 0, 1.5f));
     }
 
     @Test
@@ -929,5 +932,94 @@ class VoxelDownsamplerAndMesherTest {
         assertTrue(r >= 215 && g <= 35 && b <= 35,
                 "Alpha-weighted mipmap must preserve pure petal RGB without dark halo bleeding: rgb=(" + r + "," + g + "," + b + ")");
         assertTrue(a >= 60 && a <= 68, "Alpha must average cleanly (~64), got " + a);
+
+        // Edge RGB dilation on 16x16 cutout layer: alpha==0 neighbor next to bright green grass blade must inherit green RGB (not black!)
+        byte[] cutout16 = new byte[16 * 16 * 4];
+        int bladeIdx = (8 * 16 + 8) * 4;
+        cutout16[bladeIdx] = (byte) 70;
+        cutout16[bladeIdx + 1] = (byte) 190;
+        cutout16[bladeIdx + 2] = (byte) 55;
+        cutout16[bladeIdx + 3] = (byte) 255;
+        ClientColorLookup.dilateTransparentBorderColors(cutout16);
+        int neighborIdx = (8 * 16 + 9) * 4;
+        assertEquals(70, cutout16[neighborIdx] & 0xFF);
+        assertEquals(190, cutout16[neighborIdx + 1] & 0xFF);
+        assertEquals(55, cutout16[neighborIdx + 2] & 0xFF);
+        assertEquals(0, cutout16[neighborIdx + 3] & 0xFF, "Dilated transparent border must keep alpha == 0");
+    }
+
+    @Test
+    void cutoutCrossFloraDoesNotCullAdjacentSolidSubBlockSideFaces() {
+        CanonicalPalette blocks = CanonicalPalette.forBlocks("minecraft:air");
+        CanonicalPalette biomes = CanonicalPalette.forBiomes("minecraft:plains");
+        int carpet = blocks.getOrRegister("minecraft:moss_carpet");
+        int shortGrass = blocks.getOrRegister("minecraft:short_grass");
+        int plains = biomes.getOrRegister("minecraft:plains");
+
+        int sx = 64, sy = 16, sz = 64;
+        int[] voxels = new int[sx * sy * sz];
+        // Moss carpet at (2, 1, 2) surrounded by taller cutout-cross short_grass on +X (3, 1, 2) and +Z (2, 1, 3)
+        voxels[(1 * sz + 2) * sx + 2] = VoxelSection.pack(carpet, plains, 15, 0, false, true, true);
+        voxels[(1 * sz + 2) * sx + 3] = VoxelSection.pack(shortGrass, plains, 15, 0, false, true, true);
+        voxels[(1 * sz + 3) * sx + 2] = VoxelSection.pack(shortGrass, plains, 15, 0, false, true, true);
+
+        ColorResolver resolver = new ColorResolver() {
+            @Override
+            public int resolveRgb(String blockId, String biomeId, byte spanFlags, boolean isTopFace) {
+                return 0x5EA832;
+            }
+
+            @Override
+            public boolean isCutoutCross(String blockId) {
+                return "minecraft:short_grass".equals(blockId);
+            }
+
+            @Override
+            public int resolveSubBlockDrop(String blockId) {
+                if ("minecraft:moss_carpet".equals(blockId)) return 14;
+                if ("minecraft:short_grass".equals(blockId)) return 4;
+                return 0;
+            }
+        };
+
+        VoxelMipDownsampler.VoxelVolume vol = new VoxelMipDownsampler.VoxelVolume(sx, sy, sz, 0, 1, voxels);
+        ByteBuffer vOut = ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.nativeOrder());
+        VoxelGreedyMesher.MeshResult res = VoxelGreedyMesher.buildTileMesh(
+                vol, blocks, biomes, resolver, 0, 1, null, vOut, null);
+
+        assertFalse(res.overflowed());
+        assertEquals(1, res.opaqueDirQuads()[VoxelGreedyMesher.BUCKET_POS_X],
+                "Cutout cross flora on +X must NOT cull adjacent solid moss_carpet +X side face");
+        assertEquals(1, res.opaqueDirQuads()[VoxelGreedyMesher.BUCKET_POS_Z],
+                "Cutout cross flora on +Z must NOT cull adjacent solid moss_carpet +Z side face");
+        assertEquals(24, res.cutoutIndexCount(), "2 cutout cross flora voxels must emit 4 diagonal quads (24 indices)");
+    }
+
+    @Test
+    void floatingIslandWithOpenAirGapUnderneathDoesNotSetSolidHorizonY() {
+        CanonicalPalette blocks = CanonicalPalette.forBlocks("minecraft:air");
+        CanonicalPalette biomes = CanonicalPalette.forBiomes("minecraft:plains");
+        int stone = blocks.getOrRegister("minecraft:stone");
+        int plains = biomes.getOrRegister("minecraft:plains");
+
+        // 16x16x8 volume at stride=4 covering full 64x64 tile: air at y=0..3, solid floating sky island at y=4..6
+        int sx = 16, sy = 8, sz = 16;
+        int[] voxels = new int[sx * sy * sz];
+        int stoneVox = VoxelSection.pack(stone, plains, 15, 0, false, true);
+        for (int y = 4; y <= 6; y++) {
+            for (int z = 0; z < sz; z++) {
+                for (int x = 0; x < sx; x++) {
+                    voxels[(y * sz + z) * sx + x] = stoneVox;
+                }
+            }
+        }
+        VoxelMipDownsampler.VoxelVolume vol = new VoxelMipDownsampler.VoxelVolume(sx, sy, sz, 64, 4, voxels);
+        ByteBuffer vOut = ByteBuffer.allocateDirect(64 * 1024).order(ByteOrder.nativeOrder());
+        VoxelGreedyMesher.MeshResult res = VoxelGreedyMesher.buildTileMeshFromGrid(
+                vol, null, blocks, biomes, (blk, bio, flags, top) -> 0x808080, -64, null, true, vOut, null);
+
+        assertFalse(res.overflowed());
+        assertEquals(Integer.MIN_VALUE, res.solidHorizonY(),
+                "Floating island with open air underneath must NOT emit a solidHorizonY that would cull distant terrain below it");
     }
 }

@@ -307,12 +307,21 @@ public final class VlodRegionFile {
                     }
                     // If appending overlay overflowed a palette, fall back to full compaction so dead keys can be reclaimed
                     if (regionBlocks.hasOverflowed() || regionBiomes.hasOverflowed()) {
+                        int regionX = 0;
+                        int regionZ = 0;
+                        for (VoxelChunkSnapshot snap : overlay.values()) {
+                            if (snap != null) {
+                                regionX = regionCoord(snap.chunkX());
+                                regionZ = regionCoord(snap.chunkZ());
+                                break;
+                            }
+                        }
                         Map<Integer, VoxelChunkSnapshot> merged = new HashMap<>();
                         for (int slot = 0; slot < TOC_ENTRIES; slot++) {
                             if (overlay.containsKey(slot)) {
                                 continue;
                             }
-                            VoxelChunkSnapshot s = readSlotSnapshot(existingChannel, existingFileSize, existingHeader, 0, 0, slot, targetPath, warningLogger);
+                            VoxelChunkSnapshot s = readSlotSnapshot(existingChannel, existingFileSize, existingHeader, regionX, regionZ, slot, targetPath, warningLogger);
                             if (s != null) {
                                 merged.put(slot, s);
                             }

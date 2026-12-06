@@ -22,7 +22,7 @@ import java.util.function.IntConsumer;
 public final class VovklodConfigScreen extends Screen {
     private static final int ROW_HEIGHT = 20;
     private static final int ROW_STEP = 22;
-    private static final int ROW_COUNT = 7;
+    private static final int ROW_COUNT = 8;
     private static final int COL_GAP = 14;
 
     private final Screen parent;
@@ -42,7 +42,9 @@ public final class VovklodConfigScreen extends Screen {
     private int turboPreloadConcurrency;
     private int turboPreloadMaxServerMspt;
     private boolean enableCapture;
+    private boolean enableMultiplayer;
     private int maxCacheSizeMb;
+    private int startupPreloadBudgetMs;
 
     private PercentSlider shaderBrightnessSlider;
     private IntStepSlider turboRadiusSlider;
@@ -55,7 +57,7 @@ public final class VovklodConfigScreen extends Screen {
     private int contentTopY;
 
     public VovklodConfigScreen(Screen parent) {
-        super(Component.literal("VovKLod Settings"));
+        super(Component.translatable("vovklod.gui.title"));
         this.parent = parent;
         loadFromConfig();
     }
@@ -75,7 +77,9 @@ public final class VovklodConfigScreen extends Screen {
         this.turboPreloadConcurrency = VovklodConfig.CLIENT.turboPreloadConcurrency.get();
         this.turboPreloadMaxServerMspt = VovklodConfig.CLIENT.turboPreloadMaxServerMspt.get();
         this.enableCapture = VovklodConfig.CLIENT.enableCapture.get();
+        this.enableMultiplayer = VovklodConfig.CLIENT.enableMultiplayer.get();
         this.maxCacheSizeMb = VovklodConfig.CLIENT.maxCacheSizeMb.get();
+        this.startupPreloadBudgetMs = VovklodConfig.CLIENT.startupPreloadBudgetMs.get();
     }
 
     private void resetDraftDefaults() {
@@ -93,7 +97,9 @@ public final class VovklodConfigScreen extends Screen {
         this.turboPreloadConcurrency = VovklodConfig.CLIENT.turboPreloadConcurrency.getDefault();
         this.turboPreloadMaxServerMspt = VovklodConfig.CLIENT.turboPreloadMaxServerMspt.getDefault();
         this.enableCapture = VovklodConfig.CLIENT.enableCapture.getDefault();
+        this.enableMultiplayer = VovklodConfig.CLIENT.enableMultiplayer.getDefault();
         this.maxCacheSizeMb = VovklodConfig.CLIENT.maxCacheSizeMb.getDefault();
+        this.startupPreloadBudgetMs = VovklodConfig.CLIENT.startupPreloadBudgetMs.getDefault();
     }
 
     @Override
@@ -109,48 +115,58 @@ public final class VovklodConfigScreen extends Screen {
         // --- LEFT COLUMN: Render & Visuals ---
         int ly = contentTopY;
         addRenderableWidget(CycleButton.onOffBuilder(enableRendering)
-                .create(leftColX, ly, colWidth, ROW_HEIGHT, Component.literal("LOD Rendering"),
+                .create(leftColX, ly, colWidth, ROW_HEIGHT, Component.translatable("vovklod.gui.lod_rendering"),
                         (btn, val) -> this.enableRendering = val));
         ly += ROW_STEP;
 
         addRenderableWidget(new IntStepSlider(
                 leftColX, ly, colWidth, ROW_HEIGHT,
-                "Render Dist", " ch", 32, 512, 16, lodRenderDistanceChunks,
+                Component.translatable("vovklod.gui.render_dist"),
+                Component.translatable("vovklod.gui.unit.chunks"),
+                32, 512, 16, lodRenderDistanceChunks,
                 v -> this.lodRenderDistanceChunks = v));
         ly += ROW_STEP;
 
         addRenderableWidget(CycleButton.<LodBlockQuality>builder(q -> Component.literal(q.name()))
                 .withValues(LodBlockQuality.values())
                 .withInitialValue(lodBlockQuality)
-                .create(leftColX, ly, colWidth, ROW_HEIGHT, Component.literal("Block Quality"),
+                .create(leftColX, ly, colWidth, ROW_HEIGHT, Component.translatable("vovklod.gui.block_quality"),
                         (btn, val) -> this.lodBlockQuality = val));
         ly += ROW_STEP;
 
         addRenderableWidget(new PercentSlider(
                 leftColX, ly, colWidth, ROW_HEIGHT,
-                "Texture Detail", 0.0, 1.5, lodTextureDetail,
+                Component.translatable("vovklod.gui.texture_detail"), 0.0, 1.5, lodTextureDetail,
                 v -> this.lodTextureDetail = v));
         ly += ROW_STEP;
 
         addRenderableWidget(CycleButton.onOffBuilder(disableVanillaChunkFog)
-                .create(leftColX, ly, colWidth, ROW_HEIGHT, Component.literal("Hide Border Fog"),
+                .create(leftColX, ly, colWidth, ROW_HEIGHT, Component.translatable("vovklod.gui.hide_border_fog"),
                         (btn, val) -> this.disableVanillaChunkFog = val));
         ly += ROW_STEP;
 
         addRenderableWidget(new PercentSlider(
                 leftColX, ly, colWidth, ROW_HEIGHT,
-                "Horizon Fog", 0.0, 1.0, lodFogIntensity,
+                Component.translatable("vovklod.gui.horizon_fog"), 0.0, 1.0, lodFogIntensity,
                 v -> this.lodFogIntensity = v));
         ly += ROW_STEP;
 
         addRenderableWidget(CycleButton.onOffBuilder(enableIrisCompat)
-                .create(leftColX, ly, colWidth, ROW_HEIGHT, Component.literal("Iris Shaders"),
+                .create(leftColX, ly, colWidth, ROW_HEIGHT, Component.translatable("vovklod.gui.iris_shaders"),
                         (btn, val) -> {
                             this.enableIrisCompat = val;
                             if (this.shaderBrightnessSlider != null) {
                                 this.shaderBrightnessSlider.active = val;
                             }
                         }));
+        ly += ROW_STEP;
+
+        this.shaderBrightnessSlider = new PercentSlider(
+                leftColX, ly, colWidth, ROW_HEIGHT,
+                Component.translatable("vovklod.gui.shader_brightness"), 0.5, 1.6, irisShaderBrightness,
+                v -> this.irisShaderBrightness = v);
+        this.shaderBrightnessSlider.active = enableIrisCompat;
+        addRenderableWidget(this.shaderBrightnessSlider);
 
         // --- RIGHT COLUMN: Turbo Generator & Cache ---
         int ry = contentTopY;
@@ -158,7 +174,7 @@ public final class VovklodConfigScreen extends Screen {
         addRenderableWidget(CycleButton.<TurboPreloadMode>builder(m -> Component.literal(m.name()))
                 .withValues(TurboPreloadMode.values())
                 .withInitialValue(turboPreloadMode)
-                .create(rightColX, ry, colWidth, ROW_HEIGHT, Component.literal("Turbo Mode"),
+                .create(rightColX, ry, colWidth, ROW_HEIGHT, Component.translatable("vovklod.gui.turbo_mode"),
                         (btn, val) -> {
                             this.turboPreloadMode = val;
                             boolean enabled = val != null && val.isEnabled();
@@ -170,7 +186,9 @@ public final class VovklodConfigScreen extends Screen {
 
         this.turboRadiusSlider = new IntStepSlider(
                 rightColX, ry, colWidth, ROW_HEIGHT,
-                "Turbo Radius", " ch", 16, 512, 16, turboPreloadRadiusChunks,
+                Component.translatable("vovklod.gui.turbo_radius"),
+                Component.translatable("vovklod.gui.unit.chunks"),
+                16, 512, 16, turboPreloadRadiusChunks,
                 v -> this.turboPreloadRadiusChunks = v);
         this.turboRadiusSlider.active = turboActive;
         addRenderableWidget(this.turboRadiusSlider);
@@ -178,7 +196,9 @@ public final class VovklodConfigScreen extends Screen {
 
         this.turboConcurrencySlider = new IntStepSlider(
                 rightColX, ry, colWidth, ROW_HEIGHT,
-                "Concurrency", "", 1, 64, 1, turboPreloadConcurrency,
+                Component.translatable("vovklod.gui.concurrency"),
+                Component.empty(),
+                1, 64, 1, turboPreloadConcurrency,
                 v -> this.turboPreloadConcurrency = v);
         this.turboConcurrencySlider.active = turboActive;
         addRenderableWidget(this.turboConcurrencySlider);
@@ -186,44 +206,62 @@ public final class VovklodConfigScreen extends Screen {
 
         this.turboMsptSlider = new IntStepSlider(
                 rightColX, ry, colWidth, ROW_HEIGHT,
-                "Max MSPT", " ms", 15, 100, 5, turboPreloadMaxServerMspt,
+                Component.translatable("vovklod.gui.max_mspt"),
+                Component.translatable("vovklod.gui.unit.ms"),
+                15, 100, 5, turboPreloadMaxServerMspt,
                 v -> this.turboPreloadMaxServerMspt = v);
         this.turboMsptSlider.active = turboActive;
         addRenderableWidget(this.turboMsptSlider);
         ry += ROW_STEP;
 
         addRenderableWidget(CycleButton.onOffBuilder(enableCapture)
-                .create(rightColX, ry, colWidth, ROW_HEIGHT, Component.literal("Chunk Capture"),
+                .create(rightColX, ry, colWidth, ROW_HEIGHT, Component.translatable("vovklod.gui.chunk_capture"),
                         (btn, val) -> this.enableCapture = val));
         ry += ROW_STEP;
 
         addRenderableWidget(new IntStepSlider(
                 rightColX, ry, colWidth, ROW_HEIGHT,
-                "Disk Cache", " MB", 256, 16384, 256, maxCacheSizeMb,
+                Component.translatable("vovklod.gui.disk_cache"),
+                Component.translatable("vovklod.gui.unit.mb"),
+                256, 16384, 256, maxCacheSizeMb,
                 v -> this.maxCacheSizeMb = v));
         ry += ROW_STEP;
 
-        this.shaderBrightnessSlider = new PercentSlider(
+        addRenderableWidget(new IntStepSlider(
                 rightColX, ry, colWidth, ROW_HEIGHT,
-                "Shader Brightness", 0.5, 1.6, irisShaderBrightness,
-                v -> this.irisShaderBrightness = v);
-        this.shaderBrightnessSlider.active = enableIrisCompat;
-        addRenderableWidget(this.shaderBrightnessSlider);
+                Component.translatable("vovklod.gui.startup_prewarm"),
+                Component.translatable("vovklod.gui.unit.ms"),
+                0, 15000, 500, startupPreloadBudgetMs,
+                v -> this.startupPreloadBudgetMs = v));
+        ry += ROW_STEP;
+
+        addRenderableWidget(CycleButton.onOffBuilder(enableMultiplayer)
+                .create(rightColX, ry, colWidth, ROW_HEIGHT, Component.translatable("vovklod.gui.multiplayer_lod"),
+                        (btn, val) -> this.enableMultiplayer = val));
 
         // --- BOTTOM ACTION BAR ---
         int barY = Math.min(this.height - 26, contentTopY + ROW_STEP * ROW_COUNT + 12);
         int btnW = Math.min(120, (totalW - 16) / 3);
         int barStartX = (this.width - (btnW * 3 + 16)) / 2;
 
-        addRenderableWidget(Button.builder(Component.literal("Reset Defaults"), btn -> {
+        addRenderableWidget(Button.builder(Component.translatable("vovklod.gui.reset_defaults"), btn -> {
             resetDraftDefaults();
             rebuildWidgets();
         }).bounds(barStartX, barY, btnW, 20).build());
 
-        Button purgeBtn = Button.builder(Component.literal("Purge Cache"), btn -> {
+        Button purgeBtn = Button.builder(Component.translatable("vovklod.gui.purge_cache"), btn -> {
             OverworldLodSession session = OverworldLodSession.active();
-            if (session != null && this.minecraft != null) {
-                session.purgeCacheAndReseed(this.minecraft);
+            Minecraft mc = this.minecraft;
+            if (session != null && mc != null) {
+                btn.active = false;
+                btn.setMessage(Component.translatable("vovklod.gui.purging"));
+                session.purgeCacheAndReseed(mc).whenComplete((ignored, err) -> mc.execute(() -> {
+                    btn.setMessage(Component.translatable("vovklod.gui.purge_cache"));
+                    btn.active = (OverworldLodSession.active() != null);
+                    if (mc.player != null && OverworldLodSession.active() == session) {
+                        mc.player.displayClientMessage(Component.translatable("vovklod.command.purge.completed"), false);
+                    }
+                }));
             }
         }).bounds(barStartX + btnW + 8, barY, btnW, 20).build();
         purgeBtn.active = (OverworldLodSession.active() != null);
@@ -248,7 +286,9 @@ public final class VovklodConfigScreen extends Screen {
         VovklodConfig.CLIENT.turboPreloadConcurrency.set(turboPreloadConcurrency);
         VovklodConfig.CLIENT.turboPreloadMaxServerMspt.set(turboPreloadMaxServerMspt);
         VovklodConfig.CLIENT.enableCapture.set(enableCapture);
+        VovklodConfig.CLIENT.enableMultiplayer.set(enableMultiplayer);
         VovklodConfig.CLIENT.maxCacheSizeMb.set(maxCacheSizeMb);
+        VovklodConfig.CLIENT.startupPreloadBudgetMs.set(startupPreloadBudgetMs);
 
         VovklodConfig.SPEC.save();
 
@@ -281,15 +321,15 @@ public final class VovklodConfigScreen extends Screen {
         super.render(graphics, mouseX, mouseY, partialTick);
         int cardTop = contentTopY - 18;
         graphics.drawCenteredString(this.font, this.title, this.width / 2, Math.max(10, cardTop - 16), 0xFFFFFF);
-        graphics.drawCenteredString(this.font, Component.literal("Render & Visuals"),
+        graphics.drawCenteredString(this.font, Component.translatable("vovklod.gui.section.render"),
                 leftColX + colWidth / 2, cardTop + 5, 0x99CCFF);
-        graphics.drawCenteredString(this.font, Component.literal("Turbo Generator & Cache"),
+        graphics.drawCenteredString(this.font, Component.translatable("vovklod.gui.section.turbo"),
                 rightColX + colWidth / 2, cardTop + 5, 0x99FFCC);
     }
 
     private static final class IntStepSlider extends AbstractSliderButton {
-        private final String label;
-        private final String suffix;
+        private final Component label;
+        private final Component suffix;
         private final int min;
         private final int max;
         private final int step;
@@ -298,7 +338,7 @@ public final class VovklodConfigScreen extends Screen {
 
         IntStepSlider(
                 int x, int y, int width, int height,
-                String label, String suffix, int min, int max, int step, int initial,
+                Component label, Component suffix, int min, int max, int step, int initial,
                 IntConsumer onChange) {
             super(x, y, width, height, Component.empty(), normalize(initial, min, max));
             this.label = label;
@@ -321,7 +361,7 @@ public final class VovklodConfigScreen extends Screen {
 
         @Override
         protected void updateMessage() {
-            setMessage(Component.literal(label + ": " + current + suffix));
+            setMessage(Component.empty().append(label).append(": " + current).append(suffix));
         }
 
         @Override
@@ -335,7 +375,7 @@ public final class VovklodConfigScreen extends Screen {
     }
 
     private static final class PercentSlider extends AbstractSliderButton {
-        private final String label;
+        private final Component label;
         private final double min;
         private final double max;
         private final DoubleConsumer onChange;
@@ -343,7 +383,7 @@ public final class VovklodConfigScreen extends Screen {
 
         PercentSlider(
                 int x, int y, int width, int height,
-                String label, double min, double max, double initial,
+                Component label, double min, double max, double initial,
                 DoubleConsumer onChange) {
             super(x, y, width, height, Component.empty(),
                     max <= min ? 0.0 : Math.max(0.0, Math.min(1.0, (initial - min) / (max - min))));
@@ -358,7 +398,7 @@ public final class VovklodConfigScreen extends Screen {
         @Override
         protected void updateMessage() {
             int pct = (int) Math.round(current * 100.0);
-            setMessage(Component.literal(label + ": " + pct + "%"));
+            setMessage(Component.empty().append(label).append(": " + pct + "%"));
         }
 
         @Override

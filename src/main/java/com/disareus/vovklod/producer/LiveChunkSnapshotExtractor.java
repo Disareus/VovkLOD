@@ -276,7 +276,10 @@ public final class LiveChunkSnapshotExtractor {
             pendingUncaptured.remove(key);
         }
         List<SectionCopy> copies = copyClientSections(level, cx, cz, chunk);
-        VoxelChunkSnapshot snapshot = extractSnapshot(cx, cz, chunk.getMinSection(), chunk.getSections().length, copies);
+        boolean hasSkyLight = level.dimensionType().hasSkyLight();
+        boolean sealCaves = hasSkyLight && !level.dimensionType().hasCeiling();
+        VoxelChunkSnapshot snapshot = extractSnapshot(
+                cx, cz, chunk.getMinSection(), chunk.getSections().length, copies, sealCaves, hasSkyLight);
         if (!closed.get()) {
             onSnapshotReady.accept(snapshot);
         }
@@ -348,6 +351,11 @@ public final class LiveChunkSnapshotExtractor {
      * on the calling server thread and builds a {@link VoxelChunkSnapshot} asynchronously on {@code workerPool}.
      */
     public void extractFromServerChunkAsync(ChunkAccess chunk, Consumer<VoxelChunkSnapshot> callback) {
+        extractFromServerChunkAsync(chunk, true, true, callback);
+    }
+
+    public void extractFromServerChunkAsync(
+            ChunkAccess chunk, boolean sealCaves, boolean hasSkyLight, Consumer<VoxelChunkSnapshot> callback) {
         if (closed.get() || chunk == null || callback == null) {
             return;
         }
@@ -383,7 +391,8 @@ public final class LiveChunkSnapshotExtractor {
                 if (closed.get()) {
                     return;
                 }
-                VoxelChunkSnapshot snapshot = extractSnapshot(cx, cz, minSectionY, sectionCount, nonEmptyCopies);
+                VoxelChunkSnapshot snapshot = extractSnapshot(
+                        cx, cz, minSectionY, sectionCount, nonEmptyCopies, sealCaves, hasSkyLight);
                 if (!closed.get()) {
                     callback.accept(snapshot);
                 }
@@ -436,6 +445,8 @@ public final class LiveChunkSnapshotExtractor {
     private void submitChunkCopy(ClientLevel level, int cx, int cz, LevelChunk chunk) {
         int minSectionY = chunk.getMinSection();
         int sectionCount = chunk.getSections().length;
+        boolean hasSkyLight = level.dimensionType().hasSkyLight();
+        boolean sealCaves = hasSkyLight && !level.dimensionType().hasCeiling();
         List<SectionCopy> nonEmptyCopies = copyClientSections(level, cx, cz, chunk);
 
         try {
@@ -443,7 +454,8 @@ public final class LiveChunkSnapshotExtractor {
                 if (closed.get()) {
                     return;
                 }
-                VoxelChunkSnapshot snapshot = extractSnapshot(cx, cz, minSectionY, sectionCount, nonEmptyCopies);
+                VoxelChunkSnapshot snapshot = extractSnapshot(
+                        cx, cz, minSectionY, sectionCount, nonEmptyCopies, sealCaves, hasSkyLight);
                 if (!closed.get()) {
                     onSnapshotReady.accept(snapshot);
                 }
@@ -570,6 +582,17 @@ public final class LiveChunkSnapshotExtractor {
             int minSectionY,
             int sectionCount,
             List<? extends SectionSource> sections) {
+        return extractSnapshot(chunkX, chunkZ, minSectionY, sectionCount, sections, true, true);
+    }
+
+    public static VoxelChunkSnapshot extractSnapshot(
+            int chunkX,
+            int chunkZ,
+            int minSectionY,
+            int sectionCount,
+            List<? extends SectionSource> sections,
+            boolean sealCaves,
+            boolean hasSkyLight) {
         CanonicalPalette blockPalette = CanonicalPalette.forBlocks("minecraft:air");
         CanonicalPalette biomePalette = CanonicalPalette.forBiomes("minecraft:plains");
         if (sections == null || sections.isEmpty()) {
@@ -615,7 +638,7 @@ public final class LiveChunkSnapshotExtractor {
             SectionSource src = bySecY.get(secY);
             if (src == null) {
                 // Seal completely hollow deep cave sections underneath already-established solid terrain directly as uniform (0 B!)
-                if (secBaseWorldY + 15 < 48 && allColumnsSealedAbove(solidGroundTopY, secBaseWorldY + 27)) {
+                if (sealCaves && secBaseWorldY + 15 < 48 && allColumnsSealedAbove(solidGroundTopY, secBaseWorldY + 27)) {
                     int sealBlk = (secBaseWorldY + 15 < 0) ? deepslateSealId : stoneSealId;
                     finalSections[si] = VoxelSection.ofUniform(VoxelSection.pack(sealBlk, 0, 4, 0, false, false, false));
                 }
@@ -668,7 +691,7 @@ public final class LiveChunkSnapshotExtractor {
                             cat = info.category();
                             if (cat == BlockCategory.IGNORED_NON_SOLID) {
                                 int colGroundTop = solidGroundTopY[colIdx];
-                                if (colGroundTop != Integer.MIN_VALUE
+                                if (sealCaves && colGroundTop != Integer.MIN_VALUE
                                         && shouldSealCaveAir(src, lx, ly, lz, worldY, colGroundTop)) {
                                     int sealBlk = (worldY < 0) ? deepslateSealId : stoneSealId;
                                     sectionVoxels[yzOff | lx] = VoxelSection.pack(
@@ -685,7 +708,7 @@ public final class LiveChunkSnapshotExtractor {
                             cat = src.classify(lx, ly, lz);
                             if (cat == BlockCategory.IGNORED_NON_SOLID) {
                                 int colGroundTop = solidGroundTopY[colIdx];
-                                if (colGroundTop != Integer.MIN_VALUE
+                                if (sealCaves && colGroundTop != Integer.MIN_VALUE
                                         && shouldSealCaveAir(src, lx, ly, lz, worldY, colGroundTop)) {
                                     int sealBlk = (worldY < 0) ? deepslateSealId : stoneSealId;
                                     sectionVoxels[yzOff | lx] = VoxelSection.pack(
@@ -724,16 +747,21 @@ public final class LiveChunkSnapshotExtractor {
                             }
                         }
 
-                        int rawSky = src.topSkyLight(lx, ly, lz);
                         int skyLight;
-                        if (rawSky >= 0) {
-                            skyLight = rawSky;
-                        } else if (skyExposed) {
-                            skyLight = 15;
-                        } else if (isFlora || hasAdjacentNonSolid(src, aboveSec, belowSec, lx, ly, lz)) {
-                            skyLight = 13;
+                        if (!hasSkyLight) {
+                            // Nether & End lack sky light channels: use uniform ambient sky channel so caverns & End islands stay readable
+                            skyLight = 12;
                         } else {
-                            skyLight = 4;
+                            int rawSky = src.topSkyLight(lx, ly, lz);
+                            if (rawSky >= 0) {
+                                skyLight = rawSky;
+                            } else if (skyExposed) {
+                                skyLight = 15;
+                            } else if (isFlora || hasAdjacentNonSolid(src, aboveSec, belowSec, lx, ly, lz)) {
+                                skyLight = 13;
+                            } else {
+                                skyLight = 4;
+                            }
                         }
                         int blockLight = (directCopy != null)
                                 ? directCopy.topBlockLightWithEmission(lx, ly, lz, selfEmission)

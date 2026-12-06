@@ -26,6 +26,7 @@ import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL14;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL20;
+import org.lwjgl.opengl.GL21;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.opengl.GL31;
 import org.lwjgl.opengl.GL32;
@@ -288,11 +289,17 @@ public final class LodWorldRenderer implements AutoCloseable {
         // Zero-allocation 360-degree tile scheduling: priority dirty queue first, then bounded rolling spiral scan
         scheduleTiles360(coordinator, camChunkX, camChunkZ, camTileX, camTileZ, tileRadius, lodRenderDistanceChunks, minBuildHeight);
 
-        // Frame-1 GPU Blast: stream pre-meshed startup horizon tiles straight into VRAM at 128 tiles/frame!
-        coordinator.drainPrebuiltUploadsCutout(
-                LodTileMeshCoordinator.STARTUP_PREBUILT_BLAST_PER_FRAME, uploadTileCallback);
-        coordinator.drainCompletedUploadsCutout(
-                coordinator.activeMaxUploadsPerFrame(), uploadTileCallback);
+        // Frame-1 GPU Blast: stream pre-meshed startup horizon tiles straight into VRAM at 128 tiles/frame
+        // with batched GL_COPY_READ/WRITE_BUFFER state save/restore (at most 1 glGetInteger pair/frame instead of 256!)
+        arenaCache.beginUploadBatch();
+        try {
+            coordinator.drainPrebuiltUploadsCutout(
+                    LodTileMeshCoordinator.STARTUP_PREBUILT_BLAST_PER_FRAME, uploadTileCallback);
+            coordinator.drainCompletedUploadsCutout(
+                    coordinator.activeMaxUploadsPerFrame(), uploadTileCallback);
+        } finally {
+            arenaCache.endUploadBatch();
+        }
 
         // Zero-allocation tight-AABB frustum culling + O(N) view-space Z front-to-back bucketing (exact diagonal depth order!)
         long frameStamp = arenaCache.advanceFrameStamp();
@@ -442,6 +449,7 @@ public final class LodWorldRenderer implements AutoCloseable {
         boolean depthCleared = false;
         try {
             GL11.glDisable(GL11.GL_SCISSOR_TEST);
+            GL11.glDisable(GL11.GL_STENCIL_TEST);
             GL11.glDisable(GL30.GL_FRAMEBUFFER_SRGB);
             GL11.glViewport(0, 0, mainTarget.viewWidth, mainTarget.viewHeight);
             // Clear any GL3.3 sampler objects bound by Iris/Sodium/ImmediatelyFast so textures are always complete
@@ -524,26 +532,69 @@ public final class LodWorldRenderer implements AutoCloseable {
                     ? cachedIrisFogColor
                     : RenderSystem.getShaderFogColor();
             float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
-            float skyDarken = clamp(level.getSkyDarken(partialTick), 0.18f, 1.0f);
             float gamma = clamp(mc.options.gamma().get().floatValue(), 0.0f, 1.0f);
-            float skyDayFactor = clamp((skyDarken - 0.20f) / 0.80f, 0.0f, 1.0f);
-            float baseLight = lerp(0.16f + (0.09f * gamma), 1.0f, (float) Math.pow(skyDayFactor, 0.68));
-            float sunsetGlow = 4.0f * skyDayFactor * (1.0f - skyDayFactor);
-            float tintR = baseLight * lerp(0.82f, 1.0f, skyDayFactor);
-            float tintG = baseLight * lerp(0.88f, 1.0f, skyDayFactor);
-            float tintB = baseLight * lerp(1.18f, 1.0f, skyDayFactor);
-            tintR = clamp(lerp(tintR, Math.max(tintR, fogColor[0] * 0.95f), sunsetGlow * 0.28f), 0.14f, 1.0f);
-            tintG = clamp(lerp(tintG, Math.max(tintG, fogColor[1] * 0.95f), sunsetGlow * 0.28f), 0.15f, 1.0f);
-            tintB = clamp(lerp(tintB, Math.max(tintB, fogColor[2] * 0.95f), sunsetGlow * 0.28f), 0.20f, 1.0f);
+            boolean hasSkyLight = level.dimensionType().hasSkyLight();
+            float tintR;
+            float tintG;
+            float tintB;
+            float rainLevel;
+            float thunderLevel;
+            float weatherDim;
+            float dayFactor;
+            float nightFactor;
+            float sunsetFactor;
+            float sunContrast;
+            float stormDesat;
 
-            float rainLevel = clamp(level.getRainLevel(partialTick), 0.0f, 1.0f);
-            float thunderLevel = clamp(level.getThunderLevel(partialTick), 0.0f, 1.0f);
-            float weatherDim = lerp(1.0f, 0.82f, rainLevel) * lerp(1.0f, 0.80f, thunderLevel);
-            float dayFactor = clamp((tintR - 0.18f) / 0.82f, 0.0f, 1.0f);
-            float nightFactor = clamp(1.0f - dayFactor, 0.0f, 1.0f);
-            float sunsetFactor = 4.0f * dayFactor * (1.0f - dayFactor);
-            float sunContrast = 1.0f - rainLevel * 0.72f;
-            float stormDesat = rainLevel * 0.14f + thunderLevel * 0.10f;
+            if (hasSkyLight) {
+                float skyDarken = clamp(level.getSkyDarken(partialTick), 0.18f, 1.0f);
+                float skyDayFactor = clamp((skyDarken - 0.20f) / 0.80f, 0.0f, 1.0f);
+                float baseLight = lerp(0.16f + (0.09f * gamma), 1.0f, (float) Math.pow(skyDayFactor, 0.68));
+                float sunsetGlow = 4.0f * skyDayFactor * (1.0f - skyDayFactor);
+                tintR = baseLight * lerp(0.82f, 1.0f, skyDayFactor);
+                tintG = baseLight * lerp(0.88f, 1.0f, skyDayFactor);
+                tintB = baseLight * lerp(1.18f, 1.0f, skyDayFactor);
+                tintR = clamp(lerp(tintR, Math.max(tintR, fogColor[0] * 0.95f), sunsetGlow * 0.28f), 0.14f, 1.0f);
+                tintG = clamp(lerp(tintG, Math.max(tintG, fogColor[1] * 0.95f), sunsetGlow * 0.28f), 0.15f, 1.0f);
+                tintB = clamp(lerp(tintB, Math.max(tintB, fogColor[2] * 0.95f), sunsetGlow * 0.28f), 0.20f, 1.0f);
+
+                rainLevel = clamp(level.getRainLevel(partialTick), 0.0f, 1.0f);
+                thunderLevel = clamp(level.getThunderLevel(partialTick), 0.0f, 1.0f);
+                weatherDim = lerp(1.0f, 0.82f, rainLevel) * lerp(1.0f, 0.80f, thunderLevel);
+                dayFactor = clamp((tintR - 0.18f) / 0.82f, 0.0f, 1.0f);
+                nightFactor = clamp(1.0f - dayFactor, 0.0f, 1.0f);
+                sunsetFactor = 4.0f * dayFactor * (1.0f - dayFactor);
+                sunContrast = 1.0f - rainLevel * 0.72f;
+                stormDesat = rainLevel * 0.14f + thunderLevel * 0.10f;
+            } else if (level.dimensionType().hasCeiling()) {
+                // Nether: warm ambient cavern illumination with zero sun/weather cycle
+                float netherAmp = lerp(0.48f, 0.74f, gamma);
+                tintR = clamp(netherAmp * 1.08f, 0.28f, 0.95f);
+                tintG = clamp(netherAmp * 0.88f, 0.22f, 0.85f);
+                tintB = clamp(netherAmp * 0.82f, 0.20f, 0.80f);
+                rainLevel = 0.0f;
+                thunderLevel = 0.0f;
+                weatherDim = 1.0f;
+                dayFactor = 0.35f;
+                nightFactor = 0.0f;
+                sunsetFactor = 0.0f;
+                sunContrast = 0.15f;
+                stormDesat = 0.0f;
+            } else {
+                // End: crisp neutral-violet ambient light over the void
+                float endAmp = lerp(0.54f, 0.80f, gamma);
+                tintR = clamp(endAmp * 0.96f, 0.30f, 0.92f);
+                tintG = clamp(endAmp * 0.94f, 0.30f, 0.90f);
+                tintB = clamp(endAmp * 1.05f, 0.34f, 0.98f);
+                rainLevel = 0.0f;
+                thunderLevel = 0.0f;
+                weatherDim = 1.0f;
+                dayFactor = 0.45f;
+                nightFactor = 0.0f;
+                sunsetFactor = 0.0f;
+                sunContrast = 0.20f;
+                stormDesat = 0.0f;
+            }
 
             float sunAngle = level.getSunAngle(partialTick);
             float sx = (float) -Math.sin(sunAngle);
@@ -709,6 +760,7 @@ public final class LodWorldRenderer implements AutoCloseable {
                 // Pass 2: Translucent water over rendered seafloors (specialized water shader variant!)
                 if (anyWater) {
                     GL11.glEnable(GL11.GL_BLEND);
+                    GL14.glBlendEquation(GL14.GL_FUNC_ADD);
                     GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
                     GL11.glDepthMask(true);
 
@@ -1363,6 +1415,8 @@ public final class LodWorldRenderer implements AutoCloseable {
             int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
             int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
             int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+            int prevUnpackPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
+            GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, 0);
 
             depthCopyTex = GL11.glGenTextures();
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, depthCopyTex);
@@ -1402,6 +1456,7 @@ public final class LodWorldRenderer implements AutoCloseable {
                 attachment = GL30.GL_DEPTH_ATTACHMENT;
             }
             GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, desiredDepthFmt, width, height, 0, glFormat, glType, 0L);
+            GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, prevUnpackPbo);
             GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex);
 
             depthCopyFbo = GL30.glGenFramebuffers();
@@ -1424,6 +1479,8 @@ public final class LodWorldRenderer implements AutoCloseable {
                 int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
                 int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
                 int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+                int prevUnpackPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
+                GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, 0);
 
                 irisSkyCopyTex = GL11.glGenTextures();
                 GL11.glBindTexture(GL11.GL_TEXTURE_2D, irisSkyCopyTex);
@@ -1435,6 +1492,7 @@ public final class LodWorldRenderer implements AutoCloseable {
                 GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_BASE_LEVEL, 0);
                 GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_MAX_LEVEL, 5);
                 GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, skyW, skyH, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, 0L);
+                GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, prevUnpackPbo);
                 GL30.glGenerateMipmap(GL11.GL_TEXTURE_2D);
                 GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex);
 
@@ -1665,8 +1723,11 @@ public final class LodWorldRenderer implements AutoCloseable {
         private boolean prevColorMaskA;
         private boolean prevCull;
         private boolean prevScissor;
+        private boolean prevStencil;
         private boolean prevFramebufferSrgb;
         private boolean prevBlend;
+        private int prevBlendEqRgb;
+        private int prevBlendEqAlpha;
         private int prevBlendSrcRgb;
         private int prevBlendDstRgb;
         private int prevBlendSrcAlpha;
@@ -1733,9 +1794,12 @@ public final class LodWorldRenderer implements AutoCloseable {
             prevDepthMask = GL11.glGetBoolean(GL11.GL_DEPTH_WRITEMASK);
             prevCull = GL11.glIsEnabled(GL11.GL_CULL_FACE);
             prevScissor = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+            prevStencil = GL11.glIsEnabled(GL11.GL_STENCIL_TEST);
             prevFramebufferSrgb = GL11.glIsEnabled(GL30.GL_FRAMEBUFFER_SRGB);
             prevBlend = GL11.glIsEnabled(GL11.GL_BLEND);
             if (captureBlendFunc) {
+                prevBlendEqRgb = GL11.glGetInteger(GL20.GL_BLEND_EQUATION_RGB);
+                prevBlendEqAlpha = GL11.glGetInteger(GL20.GL_BLEND_EQUATION_ALPHA);
                 prevBlendSrcRgb = GL11.glGetInteger(GL14.GL_BLEND_SRC_RGB);
                 prevBlendDstRgb = GL11.glGetInteger(GL14.GL_BLEND_DST_RGB);
                 prevBlendSrcAlpha = GL11.glGetInteger(GL14.GL_BLEND_SRC_ALPHA);
@@ -1794,12 +1858,18 @@ public final class LodWorldRenderer implements AutoCloseable {
             } else {
                 GL11.glDisable(GL11.GL_SCISSOR_TEST);
             }
+            if (prevStencil) {
+                GL11.glEnable(GL11.GL_STENCIL_TEST);
+            } else {
+                GL11.glDisable(GL11.GL_STENCIL_TEST);
+            }
             if (prevFramebufferSrgb) {
                 GL11.glEnable(GL30.GL_FRAMEBUFFER_SRGB);
             } else {
                 GL11.glDisable(GL30.GL_FRAMEBUFFER_SRGB);
             }
             if (capturedBlendFunc) {
+                GL20.glBlendEquationSeparate(prevBlendEqRgb, prevBlendEqAlpha);
                 GL14.glBlendFuncSeparate(prevBlendSrcRgb, prevBlendDstRgb, prevBlendSrcAlpha, prevBlendDstAlpha);
             }
             if (prevBlend) {

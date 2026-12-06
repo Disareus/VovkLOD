@@ -9,10 +9,12 @@ import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.Holder;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ChunkResult;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
@@ -117,6 +119,7 @@ public final class TurboLodPreloader implements AutoCloseable {
     private long[] cachedHuntSpiral = new long[0];
     private int huntAnchorCx = Integer.MIN_VALUE;
     private int huntAnchorCz = Integer.MIN_VALUE;
+    private volatile boolean huntDispatchedForAnchor;
 
     // Fast tile-batch spiral state
     private int anchorTileX = Integer.MIN_VALUE;
@@ -300,11 +303,26 @@ public final class TurboLodPreloader implements AutoCloseable {
             int maxRadiusCfg,
             int concurrency,
             int maxMspt) {
+        tick(server, Level.OVERWORLD, camCx, camCz, vanillaRd, lodRd, mode, maxRadiusCfg, concurrency, maxMspt);
+    }
+
+    public void tick(
+            IntegratedServer server,
+            ResourceKey<Level> dimension,
+            int camCx,
+            int camCz,
+            int vanillaRd,
+            int lodRd,
+            TurboPreloadMode mode,
+            int maxRadiusCfg,
+            int concurrency,
+            int maxMspt) {
         if (closed.get() || mode == null || mode == TurboPreloadMode.OFF || server == null || !server.isRunning()) {
             return;
         }
-        ServerLevel overworld = server.overworld();
-        if (overworld == null) {
+        ResourceKey<Level> targetDim = (dimension != null) ? dimension : Level.OVERWORLD;
+        ServerLevel targetLevel = server.getLevel(targetDim);
+        if (targetLevel == null) {
             return;
         }
 
@@ -322,18 +340,21 @@ public final class TurboLodPreloader implements AutoCloseable {
         }
         ticksSinceServerDispatch++;
 
-        // All active presets run off-server SurfaceRules noise/biome synthesis scaled by the preset's batch & grid budget
-        tickFastNoiseTiles(overworld, camCx, camCz, vanillaRd, lodRd, mode, maxRadiusCfg, concurrency, health, maxMspt);
+        // Overworld-tuned fast heightmap/SurfaceRules synthesis runs only in Overworld; Nether/End use real ChunkStatus.FEATURES
+        boolean isOverworld = Level.OVERWORLD.equals(targetDim);
+        if (isOverworld) {
+            tickFastNoiseTiles(targetLevel, camCx, camCz, vanillaRd, lodRd, mode, maxRadiusCfg, concurrency, health, maxMspt);
+        }
 
-        if (mode.usesServerFeatures() || mode.usesStructureHunt()) {
+        if (mode.usesServerFeatures() || (isOverworld && mode.usesStructureHunt())) {
             int cappedMaxR = Math.min(lodRd, maxRadiusCfg);
             int featureMaxR = mode.usesServerFeatures() ? Math.min(cappedMaxR, mode.featuresMaxRadiusChunks()) : 0;
-            int huntMaxR = mode.usesStructureHunt()
+            int huntMaxR = (isOverworld && mode.usesStructureHunt())
                     ? Math.min(cappedMaxR, Math.min(mode.structureHuntMaxRadiusChunks(), STRUCTURE_HUNTER_MAX_RADIUS_CHUNKS))
                     : 0;
             int maxJobs = Math.max(1, Math.min(mode.maxServerFeatureJobs(), concurrency));
             tickServerFeaturesSpiral(
-                    server, overworld, camCx, camCz, vanillaRd, featureMaxR, huntMaxR,
+                    server, targetLevel, camCx, camCz, vanillaRd, featureMaxR, huntMaxR,
                     maxJobs, mode.featureDispatchIntervalTicks(), health, maxMspt);
         }
     }
@@ -562,20 +583,24 @@ public final class TurboLodPreloader implements AutoCloseable {
             return;
         }
 
-        // Trigger Surface-Structure Hunter only when starting, queue drained, or camera moved >= 16 chunks
-        // (never wipe in-flight village/castle queues every 4 chunks while flying!)
+        // Trigger Surface-Structure Hunter ONCE per anchor/radius (never spin-loop when queue drains!)
+        // If an earlier hunt is still finishing cancellation, retry cleanly on the next tick until dispatched.
         boolean huntMoved = huntAnchorCx == Integer.MIN_VALUE
                 || Math.max(Math.abs(camCx - huntAnchorCx), Math.abs(camCz - huntAnchorCz)) >= STRUCTURE_HUNT_RECENTER_CHUNKS
                 || cachedHuntMinR != minR
                 || cachedHuntMaxR != huntMaxR;
-        if (runHunt && (huntMoved || priorityStructureChunks.isEmpty())) {
+        if (runHunt && huntMoved) {
             huntAnchorCx = camCx;
             huntAnchorCz = camCz;
-            long huntEpoch = structureHuntEpoch.incrementAndGet();
-            if (huntMoved) {
-                priorityStructureChunks.clear();
+            huntDispatchedForAnchor = false;
+            structureHuntEpoch.incrementAndGet();
+            priorityStructureChunks.clear();
+        }
+        if (runHunt && !huntDispatchedForAnchor && !huntInFlight.get()) {
+            long huntEpoch = structureHuntEpoch.get();
+            if (scheduleStructureHunt(overworld, camCx, camCz, minR, huntMaxR, resetEpoch.get(), huntEpoch)) {
+                huntDispatchedForAnchor = true;
             }
-            scheduleStructureHunt(overworld, camCx, camCz, minR, huntMaxR, resetEpoch.get(), huntEpoch);
         }
 
         if (runFullSpiral) {
@@ -720,17 +745,17 @@ public final class TurboLodPreloader implements AutoCloseable {
      * Off-server pure-hash scan of {@link ChunkGeneratorStructureState} locating every visible vanilla &amp; modded
      * surface structure (villages, mansions, outposts, pyramids, castles, ships, towers) and queuing their 5x5 chunk footprints!
      */
-    private void scheduleStructureHunt(
+    private boolean scheduleStructureHunt(
             ServerLevel overworld, int centerCx, int centerCz, int minR, int huntMaxR, long jobEpoch, long huntEpoch) {
         if (huntMaxR < minR || closed.get()) {
-            return;
+            return false;
         }
         ChunkGeneratorStructureState structureState = overworld.getChunkSource().getGeneratorState();
         if (structureState == null) {
-            return;
+            return false;
         }
         if (!huntInFlight.compareAndSet(false, true)) {
-            return;
+            return false;
         }
         if (cachedHuntMinR != minR || cachedHuntMaxR != huntMaxR || cachedHuntSpiral.length == 0) {
             cachedHuntMinR = minR;
@@ -805,8 +830,10 @@ public final class TurboLodPreloader implements AutoCloseable {
                     huntInFlight.set(false);
                 }
             });
+            return true;
         } catch (RejectedExecutionException ignored) {
             huntInFlight.set(false);
+            return false;
         }
     }
 
@@ -857,7 +884,9 @@ public final class TurboLodPreloader implements AutoCloseable {
                             server.execute(() -> {
                                 try {
                                     if (!closed.get() && server.isRunning() && jobEpoch == resetEpoch.get()) {
-                                        extractor.extractFromServerChunkAsync(chunk, snap -> {
+                                        boolean hasSkyLight = overworld.dimensionType().hasSkyLight();
+                                        boolean sealCaves = hasSkyLight && !overworld.dimensionType().hasCeiling();
+                                        extractor.extractFromServerChunkAsync(chunk, sealCaves, hasSkyLight, snap -> {
                                             if (!closed.get() && jobEpoch == resetEpoch.get()) {
                                                 generatedCount.incrementAndGet();
                                                 onChunkReady.accept(snap);
@@ -894,6 +923,8 @@ public final class TurboLodPreloader implements AutoCloseable {
         anchorCz = Integer.MIN_VALUE;
         huntAnchorCx = Integer.MIN_VALUE;
         huntAnchorCz = Integer.MIN_VALUE;
+        huntDispatchedForAnchor = false;
+        structureHuntEpoch.incrementAndGet();
         anchorTileX = Integer.MIN_VALUE;
         anchorTileZ = Integer.MIN_VALUE;
         cachedMinR = -1;

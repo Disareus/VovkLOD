@@ -38,7 +38,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * interpolates smooth terrain slopes and floating islands across all missing chunks in the tile.
  */
 public final class NoiseColumnLodGenerator {
-    private static final int SKY_ISLAND_CHECK_ABOVE_SEA = 36;
+    private static final int SKY_ISLAND_CHECK_ABOVE_SEA = 24;
     private static final int SKY_ISLAND_PROBE_DROP = 40;
     private static final int MAX_EXPOSED_CLIFF_EVAL_DEPTH = 48;
     private static final ThreadLocal<SynthScratch> SYNTH_SCRATCH = ThreadLocal.withInitial(SynthScratch::new);
@@ -52,7 +52,28 @@ public final class NoiseColumnLodGenerator {
         final String[] colBiomeKey = new String[256];
         final Biome[] colBiomeObj = new Biome[256];
         final int[] colBiomeId = new int[256];
+        int[] coarseGroundY = new int[0];
+        int[] coarseIslandBot = new int[0];
+        int[] coarseIslandTop = new int[0];
+        int[] coarseCanopyTopY = new int[0];
+        TreeCanopyStyle[] coarseCanopyStyle = new TreeCanopyStyle[0];
+        String[] coarseBiomeKey = new String[0];
+        Biome[] coarseBiomeObj = new Biome[0];
+        int[] coarseBiomeId = new int[0];
         final List<ProceduralTree> chunkTrees = new ArrayList<>(16);
+
+        void ensureCoarseColumns(int xzCount) {
+            if (coarseGroundY.length < xzCount) {
+                coarseGroundY = new int[xzCount];
+                coarseIslandBot = new int[xzCount];
+                coarseIslandTop = new int[xzCount];
+                coarseCanopyTopY = new int[xzCount];
+                coarseCanopyStyle = new TreeCanopyStyle[xzCount];
+                coarseBiomeKey = new String[xzCount];
+                coarseBiomeObj = new Biome[xzCount];
+                coarseBiomeId = new int[xzCount];
+            }
+        }
         final int[] sectionScratch = new int[VoxelSection.VOLUME];
         final Object2IntOpenHashMap<String> blockIdCache = new Object2IntOpenHashMap<>(64);
         final Object2IntOpenHashMap<String> biomeIdCache = new Object2IntOpenHashMap<>(32);
@@ -274,6 +295,15 @@ public final class NoiseColumnLodGenerator {
         if (key.contains("wooded_badlands")) {
             return new TreeCanopyStyle("minecraft:oak_leaves", "minecraft:oak_log", 0.34f, 5, 7, 2, false, false, 140);
         }
+        // Check mangrove & tropical/jungle biomes BEFORE generic keywords ("grove", "old_growth", "giant", "swamp")
+        // so mangrove_swamp, bamboo_grove, giant_jungle, palm_grove, etc. NEVER misclassify as spruce/pine!
+        if (key.contains("mangrove")) {
+            return new TreeCanopyStyle("minecraft:mangrove_leaves", "minecraft:mangrove_log", 0.42f, 5, 8, 2, false, false, 100);
+        }
+        if (key.contains("jungle") || key.contains("bamboo") || key.contains("rainforest")
+                || key.contains("tropical") || key.contains("tropics") || key.contains("palm") || key.contains("monsoon")) {
+            return new TreeCanopyStyle("minecraft:jungle_leaves", "minecraft:jungle_log", 0.72f, 7, 12, 2, false, false, 148);
+        }
         if (key.contains("ocean") || key.contains("river") || key.contains("beach") || key.contains("desert")
                 || key.contains("badlands") || key.contains("mesa") || key.contains("canyon")
                 || key.contains("plains") || key.contains("meadow") || key.contains("mushroom")
@@ -288,33 +318,46 @@ public final class NoiseColumnLodGenerator {
         if (key.contains("dark_forest") || key.contains("roofed") || key.contains("spooky") || key.contains("shadow")) {
             return new TreeCanopyStyle("minecraft:dark_oak_leaves", "minecraft:dark_oak_log", 0.74f, 6, 9, 2, false, false, 134);
         }
-        if (key.contains("jungle") || key.contains("bamboo") || key.contains("rainforest") || key.contains("tropical")) {
-            return new TreeCanopyStyle("minecraft:jungle_leaves", "minecraft:jungle_log", 0.72f, 7, 12, 2, false, false, 134);
-        }
         if (key.contains("birch") || key.contains("aspen")) {
             return new TreeCanopyStyle("minecraft:birch_leaves", "minecraft:birch_log", 0.46f, 5, 8, 2, false, false, 136);
         }
+        if (key.contains("swamp") || key.contains("marsh") || key.contains("bog") || key.contains("bayou")) {
+            return new TreeCanopyStyle("minecraft:oak_leaves", "minecraft:oak_log", 0.30f, 5, 7, 2, false, false, 96);
+        }
+        if (key.contains("savanna") || key.contains("steppe") || key.contains("shrub") || key.contains("brushland")) {
+            return new TreeCanopyStyle("minecraft:acacia_leaves", "minecraft:acacia_log", 0.16f, 5, 7, 2, false, false, 132);
+        }
         if (key.contains("taiga") || key.contains("pine") || key.contains("spruce") || key.contains("redwood")
-                || key.contains("boreal") || key.contains("grove") || key.contains("alpine") || key.contains("cedar")
-                || key.contains("old_growth") || key.contains("giant")) {
+                || key.contains("boreal") || key.contains("alpine") || key.contains("cedar")
+                || ((key.contains("grove") || key.contains("old_growth") || key.contains("giant"))
+                        && !key.contains("lush") && !key.contains("warm") && !key.contains("oasis"))) {
             boolean snowy = key.contains("snow") || key.contains("grove") || key.contains("frozen") || key.contains("alpine");
             int maxH = (key.contains("old_growth") || key.contains("redwood") || key.contains("giant")) ? 12 : 9;
             return new TreeCanopyStyle("minecraft:spruce_leaves", "minecraft:spruce_log", 0.52f, 6, maxH, 2, true, snowy, 150);
         }
-        if (key.contains("mangrove")) {
-            return new TreeCanopyStyle("minecraft:mangrove_leaves", "minecraft:mangrove_log", 0.42f, 5, 8, 2, false, false, 100);
-        }
-        if (key.contains("swamp") || key.contains("marsh") || key.contains("bog")) {
-            return new TreeCanopyStyle("minecraft:oak_leaves", "minecraft:oak_log", 0.30f, 5, 7, 2, false, false, 96);
-        }
-        if (key.contains("savanna") || key.contains("steppe") || key.contains("shrub")) {
-            return new TreeCanopyStyle("minecraft:acacia_leaves", "minecraft:acacia_log", 0.16f, 5, 7, 2, false, false, 132);
-        }
         if (key.contains("forest") || key.contains("wood") || key.contains("timber") || key.contains("orchard")
-                || key.contains("autumn") || key.contains("maple") || key.contains("highland") || key.contains("hills")) {
+                || key.contains("autumn") || key.contains("maple") || key.contains("highland") || key.contains("hills")
+                || key.contains("lush")) {
             return new TreeCanopyStyle("minecraft:oak_leaves", "minecraft:oak_log", 0.48f, 5, 8, 2, false, false, 136);
         }
         return null;
+    }
+
+    private static final TreeCanopyStyle WARM_JUNGLE_FALLBACK_TREE =
+            new TreeCanopyStyle("minecraft:jungle_leaves", "minecraft:jungle_log", 0.58f, 6, 10, 2, false, false, 144);
+
+    /**
+     * Temperature-guarded tree canopy selector: prevents modded warm/tropical biomes (baseTemperature &gt;= 0.85)
+     * from ever rendering cold spruce/snowy trees even if their registry ID uses generic words like "grove" or "giant".
+     */
+    private static TreeCanopyStyle classifyTreeCanopy(String biomeKey, Biome biomeObj) {
+        TreeCanopyStyle base = classifyTreeCanopy(biomeKey);
+        if (base != null && biomeObj != null && biomeObj.getBaseTemperature() >= 0.82f) {
+            if ("minecraft:spruce_leaves".equals(base.leafBlock()) || base.snowyTop()) {
+                return WARM_JUNGLE_FALLBACK_TREE;
+            }
+        }
+        return base;
     }
 
     private static final String[] FLOWER_FOREST_PALETTE = {
@@ -631,10 +674,17 @@ public final class NoiseColumnLodGenerator {
                 generator, randomState, heightAccessor, tileX, tileZ, aStep, fastFarMode, sharedAnchors);
         RealSurfaceRuleEvaluator surfaceEval =
                 RealSurfaceRuleEvaluator.forGenerator(generator, randomState, heightAccessor);
+        BiomeSource biomeSource = generator.getBiomeSource();
+        FastDensityCompiler.CompiledRouter compiled = (generator instanceof NoiseBasedChunkGenerator)
+                ? FastDensityCompiler.forCurrentThread(randomState)
+                : null;
+        Climate.Sampler climateSampler = (compiled != null && compiled.climateSampler() != null)
+                ? compiled.climateSampler()
+                : (randomState != null ? randomState.sampler() : null);
 
         return synthesizeTileFromAnchors(
                 tileX, tileZ, minSectionY, sectionCount, minY, maxY, seaLevel, aStep, fStep,
-                anchors, chunkMissingMask, surfaceEval);
+                anchors, chunkMissingMask, surfaceEval, biomeSource, climateSampler);
     }
 
     /**
@@ -663,8 +713,16 @@ public final class NoiseColumnLodGenerator {
                 generator, randomState, heightAccessor, tileX, tileZ, aStep, fastFarMode, sharedAnchors);
         RealSurfaceRuleEvaluator surfaceEval =
                 RealSurfaceRuleEvaluator.forGenerator(generator, randomState, heightAccessor);
+        BiomeSource biomeSource = generator.getBiomeSource();
+        FastDensityCompiler.CompiledRouter compiled = (generator instanceof NoiseBasedChunkGenerator)
+                ? FastDensityCompiler.forCurrentThread(randomState)
+                : null;
+        Climate.Sampler climateSampler = (compiled != null && compiled.climateSampler() != null)
+                ? compiled.climateSampler()
+                : (randomState != null ? randomState.sampler() : null);
         return synthesizeCoarseVolumeFromAnchors(
-                tileX, tileZ, minY, maxY, seaLevel, stride, aStep, anchors, outBlockPalette, outBiomePalette, surfaceEval);
+                tileX, tileZ, minY, maxY, seaLevel, stride, aStep, anchors, outBlockPalette, outBiomePalette,
+                surfaceEval, biomeSource, climateSampler);
     }
 
     /**
@@ -683,7 +741,7 @@ public final class NoiseColumnLodGenerator {
             CanonicalPalette blockPalette,
             CanonicalPalette biomePalette) {
         return synthesizeCoarseVolumeFromAnchors(
-                tileX, tileZ, minY, maxY, seaLevel, stride, anchorStep, anchors, blockPalette, biomePalette, null);
+                tileX, tileZ, minY, maxY, seaLevel, stride, anchorStep, anchors, blockPalette, biomePalette, null, null, null);
     }
 
     private static VoxelMipDownsampler.VolumeWithWaterDrops synthesizeCoarseVolumeFromAnchors(
@@ -697,7 +755,9 @@ public final class NoiseColumnLodGenerator {
             AnchorSample[] anchors,
             CanonicalPalette blockPalette,
             CanonicalPalette biomePalette,
-            RealSurfaceRuleEvaluator surfaceEval) {
+            RealSurfaceRuleEvaluator surfaceEval,
+            BiomeSource biomeSource,
+            Climate.Sampler climateSampler) {
         int s = (stride == 1 || stride == 2 || stride == 4 || stride == 8 || stride == 16) ? stride : 4;
         int tileBlocks = VoxelGreedyMesher.TILE_BLOCK_SIDE;
         int sizeXZ = tileBlocks / s;
@@ -716,20 +776,27 @@ public final class NoiseColumnLodGenerator {
         int deepslateId = cachedRegister(blockPalette, blockCache, "minecraft:deepslate");
         int waterId = cachedRegister(blockPalette, blockCache, "minecraft:water");
 
-        int[] colGroundY = new int[xzCount];
-        int[] colIslandBot = new int[xzCount];
-        int[] colIslandTop = new int[xzCount];
-        int[] colCanopyTopY = new int[xzCount];
-        TreeCanopyStyle[] colCanopyStyle = new TreeCanopyStyle[xzCount];
-        String[] colBiomeKey = new String[xzCount];
-        Biome[] colBiomeObj = new Biome[xzCount];
-        int[] colBiomeId = new int[xzCount];
+        scratch.ensureCoarseColumns(xzCount);
+        int[] colGroundY = scratch.coarseGroundY;
+        int[] colIslandBot = scratch.coarseIslandBot;
+        int[] colIslandTop = scratch.coarseIslandTop;
+        int[] colCanopyTopY = scratch.coarseCanopyTopY;
+        TreeCanopyStyle[] colCanopyStyle = scratch.coarseCanopyStyle;
+        String[] colBiomeKey = scratch.coarseBiomeKey;
+        Biome[] colBiomeObj = scratch.coarseBiomeObj;
+        int[] colBiomeId = scratch.coarseBiomeId;
+        Arrays.fill(colCanopyStyle, 0, xzCount, null);
+        Arrays.fill(colBiomeKey, 0, xzCount, null);
+        Arrays.fill(colBiomeObj, 0, xzCount, null);
 
         int baseWx = tileX * tileBlocks;
         int baseWz = tileZ * tileBlocks;
         int halfS = s >>> 1;
         int minActiveY = Integer.MAX_VALUE;
         int maxActiveY = Integer.MIN_VALUE;
+        IdentityHashMap<Biome, String> localBiomeKeyMap = (biomeSource != null && climateSampler != null)
+                ? new IdentityHashMap<>(16)
+                : null;
 
         for (int gz = 0; gz < sizeXZ; gz++) {
             int tzBlock = gz * s + halfS;
@@ -750,21 +817,31 @@ public final class NoiseColumnLodGenerator {
                 AnchorSample a11 = anchors[row1 + ax + 1];
 
                 int colIdx = zOff + gx;
+                int gY = interpolateGroundY(a00, a10, a01, a11, fx, fz, minY, maxY);
+                colGroundY[colIdx] = gY;
+
                 int nearestAx = (fx >= 0.5f) ? ax + 1 : ax;
                 int nearestAz = (fz >= 0.5f) ? az + 1 : az;
                 AnchorSample nearestAnchor = anchors[nearestAz * gridSide + nearestAx];
                 String bKey = nearestAnchor.biomeKey();
+                Biome bObj = nearestAnchor.biomeObj();
+                // Exact 4x4 quartet biome lookup at biome borders so Taiga/Spruce NEVER bleeds into adjacent Jungle!
+                if (localBiomeKeyMap != null && gY != Integer.MIN_VALUE && !haveUniformBiome(a00, a10, a01, a11)) {
+                    Holder<Biome> exactH = lookupBiomeHolder(biomeSource, climateSampler, baseWx + txBlock, gY, baseWz + tzBlock);
+                    if (exactH != null && exactH.isBound()) {
+                        bObj = exactH.value();
+                        bKey = resolveBiomeKey(exactH, localBiomeKeyMap);
+                    }
+                }
                 if (bKey == null) {
                     bKey = "minecraft:plains";
                 }
                 colBiomeKey[colIdx] = bKey;
-                colBiomeObj[colIdx] = nearestAnchor.biomeObj();
+                colBiomeObj[colIdx] = bObj;
                 colBiomeId[colIdx] = cachedRegister(biomePalette, biomeCache, bKey);
                 colCanopyTopY[colIdx] = Integer.MIN_VALUE;
                 colCanopyStyle[colIdx] = null;
 
-                int gY = interpolateGroundY(a00, a10, a01, a11, fx, fz, minY, maxY);
-                colGroundY[colIdx] = gY;
                 if (gY != Integer.MIN_VALUE) {
                     int lowSurf = Math.max(minY, gY - Math.max(s * 2, 12));
                     if (lowSurf < minActiveY) minActiveY = lowSurf;
@@ -772,7 +849,7 @@ public final class NoiseColumnLodGenerator {
                     if (topCol > maxActiveY) maxActiveY = topCol;
 
                     if (gY >= seaLevel) {
-                        TreeCanopyStyle treeStyle = classifyTreeCanopy(bKey);
+                        TreeCanopyStyle treeStyle = classifyTreeCanopy(bKey, bObj);
                         if (treeStyle != null && gY <= treeStyle.maxTreeY()) {
                             int h = hash2d(baseWx + gx * s, baseWz + gz * s);
                             float prob = (h & 0xFFFF) / 65536.0f;
@@ -981,6 +1058,8 @@ public final class NoiseColumnLodGenerator {
             }
         }
 
+        // Clear Biome references from thread-local scratch so world unloads never retain Biome instances
+        Arrays.fill(colBiomeObj, 0, xzCount, null);
         return new VoxelMipDownsampler.VolumeWithWaterDrops(
                 new VoxelMipDownsampler.VoxelVolume(sizeXZ, sizeY, sizeXZ, volMinWorldY, s, voxels),
                 waterDrops);
@@ -1052,7 +1131,8 @@ public final class NoiseColumnLodGenerator {
                             anchors[az0 * 9 + ax0],
                             anchors[az0 * 9 + ax0 + 2],
                             anchors[(az0 + 2) * 9 + ax0],
-                            anchors[(az0 + 2) * 9 + ax0 + 2]);
+                            anchors[(az0 + 2) * 9 + ax0 + 2],
+                            seaLevel);
                 }
             }
             for (int cz = 0; cz < 8; cz += 2) {
@@ -1138,7 +1218,12 @@ public final class NoiseColumnLodGenerator {
         return anchors;
     }
 
-    private static boolean isFlatUniformCell(AnchorSample c00, AnchorSample c10, AnchorSample c01, AnchorSample c11) {
+    private static boolean haveUniformBiome(AnchorSample a00, AnchorSample a10, AnchorSample a01, AnchorSample a11) {
+        String b0 = a00.biomeKey();
+        return b0 != null && b0.equals(a10.biomeKey()) && b0.equals(a01.biomeKey()) && b0.equals(a11.biomeKey());
+    }
+
+    private static boolean isFlatUniformCell(AnchorSample c00, AnchorSample c10, AnchorSample c01, AnchorSample c11, int seaLevel) {
         if (c00.hasIsland() || c10.hasIsland() || c01.hasIsland() || c11.hasIsland()) {
             return false;
         }
@@ -1148,11 +1233,14 @@ public final class NoiseColumnLodGenerator {
         }
         int minG = Math.min(Math.min(g0, g1), Math.min(g2, g3));
         int maxG = Math.max(Math.max(g0, g1), Math.max(g2, g3));
-        if (maxG - minG > 3) {
+        if (maxG - minG > 2) {
             return false;
         }
-        String b0 = c00.biomeKey();
-        return b0 != null && b0.equals(c10.biomeKey()) && b0.equals(c01.biomeKey()) && b0.equals(c11.biomeKey());
+        // Never skip midpoint sampling in shallow coastal waters (seaLevel - 14 .. seaLevel + 4) so small islands never get skipped!
+        if (maxG >= seaLevel - 14 && minG <= seaLevel + 4) {
+            return false;
+        }
+        return haveUniformBiome(c00, c10, c01, c11);
     }
 
     private static AnchorSample midpointAnchor(AnchorSample a, AnchorSample b) {
@@ -1183,20 +1271,12 @@ public final class NoiseColumnLodGenerator {
             boolean fastFarMode,
             BiomeSource biomeSource,
             IdentityHashMap<Biome, String> biomeKeyCache) {
-        // Separate exact (fastFarMode=false) vs coarse far keys so coarse far probes never poison near high-detail tiles!
+        // Unified exact cache key (finalDensity is now ALWAYS evaluated so far islands/mountains never vanish or poison cache!)
         long exactKey = (((long) wx) << 32) | (wz & 0xFFFFFFFFL);
-        long farKey = (((long) (wx ^ 0x40000000)) << 32) | (wz & 0xFFFFFFFFL);
-        long storeKey = fastFarMode ? farKey : exactKey;
         if (sharedAnchors != null) {
             AnchorSample cached = sharedAnchors.get(exactKey);
             if (cached != null) {
                 return cached;
-            }
-            if (fastFarMode) {
-                cached = sharedAnchors.get(farKey);
-                if (cached != null) {
-                    return cached;
-                }
             }
         }
         AnchorSample sampled;
@@ -1209,7 +1289,7 @@ public final class NoiseColumnLodGenerator {
                     generator, randomState, heightAccessor, wx, wz, minY, maxY, biomeSource, biomeKeyCache);
         }
         if (sharedAnchors != null && sharedAnchors.size() < 65536) {
-            sharedAnchors.putIfAbsent(storeKey, sampled);
+            sharedAnchors.putIfAbsent(exactKey, sampled);
         }
         return sampled;
     }
@@ -1232,7 +1312,7 @@ public final class NoiseColumnLodGenerator {
             boolean[] chunkMissingMask) {
         return synthesizeTileFromAnchors(
                 tileX, tileZ, minSectionY, sectionCount, minY, maxY, seaLevel, anchorStep, fillStep,
-                anchors, chunkMissingMask, null);
+                anchors, chunkMissingMask, null, null, null);
     }
 
     private static VoxelChunkSnapshot[] synthesizeTileFromAnchors(
@@ -1247,7 +1327,9 @@ public final class NoiseColumnLodGenerator {
             int fillStep,
             AnchorSample[] anchors,
             boolean[] chunkMissingMask,
-            RealSurfaceRuleEvaluator surfaceEval) {
+            RealSurfaceRuleEvaluator surfaceEval,
+            BiomeSource biomeSource,
+            Climate.Sampler climateSampler) {
         int side = VoxelGreedyMesher.TILE_CHUNK_SIDE;
         int tileBlocks = VoxelGreedyMesher.TILE_BLOCK_SIDE;
         int cellsPerTile = tileBlocks / anchorStep;
@@ -1286,6 +1368,9 @@ public final class NoiseColumnLodGenerator {
         int stoneId = cachedRegister(blockPalette, blockCache, "minecraft:stone");
         int deepslateId = cachedRegister(blockPalette, blockCache, "minecraft:deepslate");
         int waterId = cachedRegister(blockPalette, blockCache, "minecraft:water");
+        IdentityHashMap<Biome, String> localBiomeKeyMap = (biomeSource != null && climateSampler != null)
+                ? new IdentityHashMap<>(16)
+                : null;
 
         for (int cdz = 0; cdz < side; cdz++) {
             for (int cdx = 0; cdx < side; cdx++) {
@@ -1326,16 +1411,30 @@ public final class NoiseColumnLodGenerator {
                         AnchorSample a11 = anchors[row1 + ax + 1];
 
                         int colIdx = czIdx * colsPerChunkAxis + cxIdx;
+                        int gY = interpolateGroundY(a00, a10, a01, a11, fx, fz, minY, maxY);
+                        colGroundY[colIdx] = gY;
+
                         int nearestAx = (fx >= 0.5f) ? ax + 1 : ax;
                         int nearestAz = (fz >= 0.5f) ? az + 1 : az;
                         AnchorSample nearestAnchor = anchors[nearestAz * gridSide + nearestAx];
                         String bKey = nearestAnchor.biomeKey();
+                        Biome bObj = nearestAnchor.biomeObj();
+                        // Exact 4x4 quartet biome lookup on biome transition cells eliminates spruce-in-jungle border errors!
+                        if (localBiomeKeyMap != null && gY != Integer.MIN_VALUE && !haveUniformBiome(a00, a10, a01, a11)) {
+                            int exactWx = chunkWorldX + (cxIdx * fillStep) + halfStep;
+                            int exactWz = chunkWorldZ + (czIdx * fillStep) + halfStep;
+                            Holder<Biome> exactH = lookupBiomeHolder(biomeSource, climateSampler, exactWx, gY, exactWz);
+                            if (exactH != null && exactH.isBound()) {
+                                bObj = exactH.value();
+                                bKey = resolveBiomeKey(exactH, localBiomeKeyMap);
+                            }
+                        }
                         if (bKey == null) {
                             bKey = "minecraft:plains";
                         }
                         int bId = cachedRegister(biomePalette, biomeCache, bKey);
                         colBiomeKey[colIdx] = bKey;
-                        colBiomeObj[colIdx] = nearestAnchor.biomeObj();
+                        colBiomeObj[colIdx] = bObj;
                         colBiomeId[colIdx] = bId;
                         colCanopyTopY[colIdx] = Integer.MIN_VALUE;
                         colCanopyStyle[colIdx] = null;
@@ -1344,9 +1443,6 @@ public final class NoiseColumnLodGenerator {
                         } else if (bId != defaultBiomeId) {
                             singleBiome = false;
                         }
-
-                        int gY = interpolateGroundY(a00, a10, a01, a11, fx, fz, minY, maxY);
-                        colGroundY[colIdx] = gY;
 
                         if (gY == Integer.MIN_VALUE) {
                             anyVoid = true;
@@ -1363,7 +1459,7 @@ public final class NoiseColumnLodGenerator {
                             }
                             // For coarse far tiles (fillStep >= 4), synthesize fluffy column-level forest canopies
                             if (fillStep >= 4 && gY >= seaLevel) {
-                                TreeCanopyStyle treeStyle = classifyTreeCanopy(bKey);
+                                TreeCanopyStyle treeStyle = classifyTreeCanopy(bKey, bObj);
                                 if (treeStyle != null && gY <= treeStyle.maxTreeY()) {
                                     int h = hash2d(chunkWorldX + cxIdx * fillStep, chunkWorldZ + czIdx * fillStep);
                                     float prob = (h & 0xFFFF) / 65536.0f;
@@ -1443,7 +1539,7 @@ public final class NoiseColumnLodGenerator {
                             if (computeColumnSlopePerBlock(colGroundY, colsPerChunkAxis, lx / fillStep, lz / fillStep, fillStep) >= 1.25f) {
                                 continue; // Never spawn trees perched on sheer rock cliffs
                             }
-                            TreeCanopyStyle style = classifyTreeCanopy(colBiomeKey[cIdx]);
+                            TreeCanopyStyle style = classifyTreeCanopy(colBiomeKey[cIdx], colBiomeObj[cIdx]);
                             if (style == null || gY > style.maxTreeY()) {
                                 continue;
                             }
@@ -1732,31 +1828,10 @@ public final class NoiseColumnLodGenerator {
         if (topBound < minY) {
             return new AnchorSample(Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, "minecraft:plains");
         }
-        // Step 1: Locate cave-free outer terrain envelope using fast initialDensityWithoutJaggedness when available.
-        // Prevents warm-start hintY from hitting a 3D cave inside a mountain and punching a 40-80 block sinkhole!
-        DensityFunction envFn = (initialDensity != null) ? initialDensity : finalDensity;
-        int envTop = findHighestSolidSurface(envFn, ctx, wx, wz, minY, topBound, hintY, fastFarMode ? 2 : 4);
-
-        int topY;
-        DensityFunction probeFn;
-        if (fastFarMode && initialDensity != null) {
-            probeFn = initialDensity;
-            topY = envTop;
-        } else {
-            probeFn = finalDensity;
-            // Refine around cave-free envelope height with full finalDensity (captures jagged peaks & surface carvings)
-            int refineHint = (envTop != Integer.MIN_VALUE) ? envTop : hintY;
-            topY = findHighestSolidSurface(finalDensity, ctx, wx, wz, minY, topBound, refineHint, 1);
-            // If finalDensity plunged deep into an interior 3D cave (> 24 blocks below solid envelope), keep mountain roof
-            if (envTop != Integer.MIN_VALUE && (topY == Integer.MIN_VALUE || envTop - topY > 24)) {
-                int checkAbove = Math.min(topBound, envTop + 4);
-                if (isSolidDensity(finalDensity, ctx, wx, envTop, wz)
-                        || isSolidDensity(finalDensity, ctx, wx, checkAbove, wz)) {
-                    topY = findHighestSolidSurface(finalDensity, ctx, wx, wz, minY, topBound, checkAbove, 1);
-                }
-            }
-        }
-
+        // Always scan top-down with true finalDensity (2D splines are already DAG-memoized per column in FastDensityCompiler!).
+        // Never substitute initialDensityWithoutJaggedness and never walk bottom-up from hintY, which previously got trapped
+        // inside caves beneath coastal islands, jagged peaks, shattered savannas, and mesa hoodoos — making whole mountains/islands vanish!
+        int topY = findHighestSolidSurfaceTopDown(finalDensity, ctx, wx, wz, minY, topBound, seaLevel, hintY, 1);
         if (topY == Integer.MIN_VALUE) {
             return new AnchorSample(Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, "minecraft:plains");
         }
@@ -1765,12 +1840,16 @@ public final class NoiseColumnLodGenerator {
         String biomeKey = resolveBiomeKey(biomeHolder, biomeKeyCache);
         Biome biomeObj = (biomeHolder != null && biomeHolder.isBound()) ? biomeHolder.value() : null;
 
-        // Quick floating-island check only for high near/mid terrain (> seaLevel + 36)
-        if (!fastFarMode && topY >= seaLevel + SKY_ISLAND_CHECK_ABOVE_SEA) {
-            int probeBelow = Math.max(seaLevel + 2, topY - SKY_ISLAND_PROBE_DROP);
-            if (!isSolidDensity(probeFn, ctx, wx, probeBelow, wz)) {
-                int islandBot = refineIslandBottom(probeFn, ctx, wx, wz, probeBelow, topY);
-                int groundY = findGroundBelow(probeFn, ctx, wx, wz, probeBelow - 16, probeBelow, minY);
+        // Detect floating islands / sky arches at ALL distances (> seaLevel + 24) so sky islands never pop in late!
+        if (topY >= seaLevel + SKY_ISLAND_CHECK_ABOVE_SEA) {
+            int probeA = Math.max(seaLevel + 2, topY - 24);
+            int probeB = Math.max(seaLevel + 2, topY - SKY_ISLAND_PROBE_DROP);
+            int airProbe = !isSolidDensity(finalDensity, ctx, wx, probeA, wz)
+                    ? probeA
+                    : (!isSolidDensity(finalDensity, ctx, wx, probeB, wz) ? probeB : Integer.MIN_VALUE);
+            if (airProbe != Integer.MIN_VALUE) {
+                int islandBot = refineIslandBottom(finalDensity, ctx, wx, wz, airProbe, topY);
+                int groundY = findHighestSolidSurfaceTopDown(finalDensity, ctx, wx, wz, minY, airProbe - 1, seaLevel, seaLevel, 2);
                 return new AnchorSample(groundY, islandBot, topY, biomeKey, biomeObj);
             }
         }
@@ -1778,77 +1857,68 @@ public final class NoiseColumnLodGenerator {
         return new AnchorSample(topY, Integer.MIN_VALUE, topY, biomeKey, biomeObj);
     }
 
-    private static int findHighestSolidSurface(
+    public static int findHighestSolidSurfaceTopDown(
+            DensityFunction probeFn,
+            int wx,
+            int wz,
+            int minY,
+            int topBound,
+            int seaLevel,
+            int hintY,
+            int refineTol) {
+        return findHighestSolidSurfaceTopDown(
+                probeFn, new MutablePointContext(), wx, wz, minY, topBound, seaLevel, hintY, refineTol);
+    }
+
+    /**
+     * Strictly top-down surface finder: scans high sky down to {@code hintCeiling} in 16-block steps, then scans
+     * {@code hintCeiling} down to {@code minY} in 8-block steps before binary-refining to 1-block precision.
+     * Guarantees caves underneath mountains or islands can NEVER hide the mountain/island above them!
+     */
+    private static int findHighestSolidSurfaceTopDown(
             DensityFunction probeFn,
             MutablePointContext ctx,
             int wx,
             int wz,
             int minY,
             int topBound,
+            int seaLevel,
             int hintY,
             int refineTol) {
-        int startY = clampInt(hintY, minY, topBound);
-        int solidLo = Integer.MIN_VALUE;
-        int airHi = topBound;
-
-        // Neighbor-coherent warm-start: 90% of columns locate the exact bracket in 2-4 probes instead of 10-14!
-        if (isSolidDensity(probeFn, ctx, wx, startY, wz)) {
-            solidLo = startY;
-            int step = 8;
-            int y = startY + step;
-            boolean hitAir = false;
-            while (y <= topBound) {
-                if (!isSolidDensity(probeFn, ctx, wx, y, wz)) {
-                    airHi = y;
-                    hitAir = true;
-                    break;
-                }
-                solidLo = y;
-                step = Math.min(48, step << 1);
-                y += step;
-            }
-            if (!hitAir) {
-                if (solidLo < topBound && isSolidDensity(probeFn, ctx, wx, topBound, wz)) {
-                    return topBound;
-                }
-                airHi = topBound;
-            }
-        } else {
-            airHi = startY;
-            int step = 12;
-            int y = startY - step;
-            while (y >= minY) {
-                if (isSolidDensity(probeFn, ctx, wx, y, wz)) {
-                    solidLo = y;
-                    break;
-                }
-                airHi = y;
-                step = Math.min(32, step + 8);
-                y -= step;
-            }
-            // Fallback high-mountain check only if hintY was low and column might have a sky island / spire above startY
-            if (solidLo == Integer.MIN_VALUE && startY < topBound) {
-                int yHi = topBound;
-                int prevAir = topBound + 1;
-                while (yHi > startY) {
-                    if (isSolidDensity(probeFn, ctx, wx, yHi, wz)) {
-                        solidLo = yHi;
-                        airHi = Math.min(topBound, prevAir);
-                        if (solidLo == topBound) {
-                            return topBound;
-                        }
-                        break;
-                    }
-                    prevAir = yHi;
-                    yHi -= 32;
-                }
-            }
-        }
-
-        if (solidLo == Integer.MIN_VALUE) {
+        if (topBound < minY) {
             return Integer.MIN_VALUE;
         }
-        return refineTopSurface(probeFn, ctx, wx, wz, solidLo, airHi, refineTol);
+        if (isSolidDensity(probeFn, ctx, wx, topBound, wz)) {
+            return topBound;
+        }
+
+        int hintCeiling = clampInt(Math.max(hintY + 48, seaLevel + 112), minY, topBound);
+        int prevAir = topBound;
+
+        // Phase 1: Fast 16-block scan through upper atmosphere (topBound down to hintCeiling)
+        int y = topBound - 16;
+        while (y > hintCeiling) {
+            if (isSolidDensity(probeFn, ctx, wx, y, wz)) {
+                return refineTopSurface(probeFn, ctx, wx, wz, y, prevAir, refineTol);
+            }
+            prevAir = y;
+            y -= 16;
+        }
+
+        // Phase 2: Fine 8-block top-down scan from hintCeiling down to minY (catches thin floating islands, arches & peaks!)
+        y = Math.min(prevAir - 8, hintCeiling);
+        while (y >= minY) {
+            if (isSolidDensity(probeFn, ctx, wx, y, wz)) {
+                return refineTopSurface(probeFn, ctx, wx, wz, y, prevAir, refineTol);
+            }
+            prevAir = y;
+            y -= 8;
+        }
+
+        if (prevAir > minY && isSolidDensity(probeFn, ctx, wx, minY, wz)) {
+            return refineTopSurface(probeFn, ctx, wx, wz, minY, prevAir, refineTol);
+        }
+        return Integer.MIN_VALUE;
     }
 
     private static int refineTopSurface(
@@ -1879,20 +1949,6 @@ public final class NoiseColumnLodGenerator {
             }
         }
         return hi;
-    }
-
-    private static int findGroundBelow(
-            DensityFunction density, MutablePointContext ctx, int wx, int wz, int startY, int prevAirY, int minY) {
-        int y = startY;
-        int airAbove = prevAirY;
-        while (y >= minY) {
-            if (isSolidDensity(density, ctx, wx, y, wz)) {
-                return refineTopSurface(density, ctx, wx, wz, y, airAbove, 2);
-            }
-            airAbove = y;
-            y -= 16;
-        }
-        return Integer.MIN_VALUE;
     }
 
     private static boolean isSolidDensity(DensityFunction density, MutablePointContext ctx, int wx, int wy, int wz) {

@@ -182,45 +182,45 @@ void main() {
 
 #else
     float detailScale = u_RenderParams.x;
-    if (eyeDist < 1800.0 && detailScale > 0.02) {
+    if (eyeDist < 8600.0 && detailScale > 0.02) {
         // Native Minecraft / Voxy sharp pixel-art AA texel filter:
         // ONLY snaps texels when magnifying / near-1:1 (fw < 1.0 texel/px) and smoothly disables before fw == 1.0
-        // so distant mipmapped slopes get 100% pure 16x AF linear-space mipmaps with ZERO discontinuities or stipple!
+        // so blocks out past 512..1024m stay razor-sharp like original Minecraft with ZERO mipmap mush or stipple!
         vec2 sampleUv = v_FaceUv;
-        float sharpMag = 0.0;
-        if (eyeDist < 384.0) {
-            // Half-texel shifted sharp bilinear pixel-art AA (paired with GL_LINEAR mag filter in BlockTextureArray):
-            // flattens UV interiors onto exact texel centers (i + 0.5) and anti-aliases cleanly across boundaries!
+        if (eyeDist < 1024.0) {
             vec2 p = v_FaceUv * 16.0 + 0.5;
             vec2 fw = max(abs(dUdx) + abs(dUdy), vec2(1e-4)) * 16.0;
             vec2 f = fract(p);
             vec2 sharpOffset = clamp((f - 0.5) / fw + 0.5, 0.0, 1.0);
-            vec2 magWeight = 1.0 - smoothstep(0.55, 0.98, fw);
+            vec2 magWeight = 1.0 - smoothstep(0.62, 1.02, fw);
             sampleUv = (floor(p) + mix(f, sharpOffset, magWeight) - 0.5) * (1.0 / 16.0);
-            sharpMag = min(magWeight.x, magWeight.y);
         }
+#if VOVKLOD_PASS_CUTOUT
+        // Clamp crossed 0..1 flora UVs half a texel inside [0, 1] so GL_REPEAT never wraps bottom stems onto top tips!
+        sampleUv = clamp(sampleUv, vec2(0.03125), vec2(0.96875));
+#endif
 
-        // Keep crisp 16x anisotropic mipmaps across visible mountains (gentle 0.78x gradient sharpening prevents premature mip-4 collapse)
-        float gradMult = u_RenderParams.y * 0.78;
+        // Keep crisp 16x anisotropic mipmaps across the entire 512-chunk (8192m) LoD horizon!
+        float gradMult = u_RenderParams.y * 0.72;
         vec4 texFull = textureGrad(u_BlockTexArray, vec3(sampleUv, float(v_TexLayer)), dUdx * gradMult, dUdy * gradMult);
 #if VOVKLOD_PASS_CUTOUT
-        // Distance-compensated alpha-cutout keeps crisp grass blades & flower petals close up without thinning out at distance!
-        float alphaRef = mix(0.42, 0.16, smoothstep(48.0, 420.0, eyeDist));
+        // Crisp cutout threshold (paired with RGB border dilation in ClientColorLookup -> zero dark outline around grass!)
+        float alphaRef = mix(0.52, 0.30, smoothstep(64.0, 560.0, eyeDist));
         if (texFull.a < alphaRef) {
             discard;
         }
 #endif
-        float blendOut = smoothstep(1400.0, 1800.0, eyeDist);
+        float blendOut = smoothstep(7600.0, 8600.0, eyeDist);
 
         // Multi-scale Voxy-grade macro texture detail on coarse voxels (stride >= 2):
         // When 1-block UV compresses past mip-3 toward a flat 1x1 color, blend in the same authentic block texture
-        // at voxel-appropriate scale (1/2x or 1/4x) so far mountains, blackstone & terracotta keep crisp rock grain!
+        // at voxel-appropriate scale (1/2x..1/8x) so far mountains, blackstone & terracotta keep crisp block detail out to 512 chunks!
 #if !VOVKLOD_PASS_CUTOUT
         if (v_VoxelScale > 1.5 && v_TexLayer > 0 && blendOut < 0.99) {
             float uvFootprint = max(max(abs(dUdx.x) + abs(dUdy.x), abs(dUdx.y) + abs(dUdy.y)), 0.0);
-            float macroBlend = smoothstep(0.26, 0.85, uvFootprint) * (1.0 - blendOut) * 0.74;
+            float macroBlend = smoothstep(0.28, 0.88, uvFootprint) * (1.0 - blendOut) * 0.78;
             if (macroBlend > 0.01) {
-                float invMacro = 1.0 / min(v_VoxelScale, 4.0);
+                float invMacro = 1.0 / min(v_VoxelScale, 8.0);
                 vec4 texMacro = textureGrad(
                         u_BlockTexArray,
                         vec3(v_FaceUv * invMacro, float(v_TexLayer)),
@@ -237,44 +237,45 @@ void main() {
 
         vec3 albedo;
         if (v_OpaqueFlags.x > 0.5 && v_TexLayer > 0) {
-            // On coarse distant slopes (stride >= 2), lift grass-side overlay coverage so green hills stay lush
-            // like Voxy instead of exposing 4m/8m brown dirt staircases when grass_block_side averages to dirt!
-            float grassMask = texSample.a;
+            vec3 baseGrassSide = texSample.rgb * mix(vec3(1.0), v_Color, texSample.a);
             if (v_VoxelScale > 1.5) {
-                float topFrac = 1.0 - fract(-v_FaceUv.y / v_VoxelScale);
-                float coarseTopBand = smoothstep(0.32, 0.72, topFrac);
-                float distGrassLift = clamp((v_VoxelScale - 1.0) * 0.16 + smoothstep(240.0, 680.0, eyeDist) * 0.28, 0.0, 0.62);
-                grassMask = max(grassMask, max(coarseTopBand * 0.88, distGrassLift));
+                // Blend coarse distant grass-side slopes cleanly toward lush biome grass (never multiply brown dirt * green = dark mud!)
+                // v_FaceUv.y = -worldY, so fract(-v_FaceUv.y / v_VoxelScale) runs 0 at voxel bottom -> 1 at voxel top!
+                float topFrac = fract(-v_FaceUv.y / v_VoxelScale);
+                float coarseTopBand = smoothstep(0.36, 0.76, topFrac) * 0.78;
+                float distGrassLift = clamp((v_VoxelScale - 1.0) * 0.14 + smoothstep(320.0, 900.0, eyeDist) * 0.28, 0.0, 0.56);
+                float lift = max(coarseTopBand, distGrassLift) * (1.0 - texSample.a);
+                albedo = mix(baseGrassSide, v_Color * 0.58, lift);
+            } else {
+                albedo = baseGrassSide;
             }
-            albedo = texSample.rgb * mix(vec3(1.0), v_Color, grassMask);
         } else {
             albedo = texSample.rgb * v_Color;
         }
 
-        // Screen-space micro-relief + per-block voxel variation across active LoD range (220..760m, with 28m dFdx margin)
-        if (eyeDist < 788.0) {
-            float blockFade = 1.0 - smoothstep(220.0, 760.0, eyeDist);
-            float texLum = dot(texFull.rgb, vec3(0.299, 0.587, 0.114));
-            float microBevel = clamp((dFdx(texLum) - dFdy(texLum)) * 0.42, -0.075, 0.075);
-            albedo *= 1.0 + microBevel * v_SunCatch * blockFade * max(sharpMag, 0.40);
-
-            vec3 samplePos;
-            if (v_AxisGroup == 0) {
-                samplePos = vec3(v_FaceUv.x, v_PlaneCoord, v_FaceUv.y);
-            } else if (v_AxisGroup == 1) {
-                samplePos = vec3(v_FaceUv.x, -v_FaceUv.y, v_PlaneCoord);
+#if !VOVKLOD_PASS_CUTOUT
+        // Subtle per-block variation ONLY on non-foliage solid terrain (zero artificial emboss/outline halo on grass or leaves!)
+        if (v_OpaqueFlags.z < 0.5) {
+            if (eyeDist < 900.0) {
+                float blockFade = 1.0 - smoothstep(300.0, 880.0, eyeDist);
+                vec3 samplePos;
+                if (v_AxisGroup == 0) {
+                    samplePos = vec3(v_FaceUv.x, v_PlaneCoord, v_FaceUv.y);
+                } else if (v_AxisGroup == 1) {
+                    samplePos = vec3(v_FaceUv.x, -v_FaceUv.y, v_PlaneCoord);
+                } else {
+                    samplePos = vec3(v_PlaneCoord, -v_FaceUv.y, v_FaceUv.x);
+                }
+                float blockNoise = hash31(floor(samplePos));
+                albedo *= 1.0 + (blockNoise - 0.5) * (v_OpaqueFlags.y * 0.45) * blockFade;
             } else {
-                samplePos = vec3(v_PlaneCoord, -v_FaceUv.y, v_FaceUv.x);
+                float midGrainFade = (1.0 - smoothstep(900.0, 6400.0, eyeDist)) * min(detailScale, 1.0);
+                float grainScale = 1.0 / max(1.0, min(v_VoxelScale, 4.0));
+                float midGrain = hash21(floor(v_FaceUv * grainScale));
+                albedo *= 1.0 + (midGrain - 0.5) * (v_OpaqueFlags.y * 0.55 * midGrainFade);
             }
-            float blockNoise = hash31(floor(samplePos));
-            albedo *= 1.0 + (blockNoise - 0.5) * (v_OpaqueFlags.y * 1.15) * blockFade;
-        } else {
-            // Crisp voxel-aligned rock/foliage grain so distant greedy quads never collapse into flat plastic sheets
-            float midGrainFade = (1.0 - smoothstep(788.0, 1750.0, eyeDist)) * min(detailScale, 1.0);
-            float grainScale = 1.0 / max(1.0, min(v_VoxelScale, 2.0));
-            float midGrain = hash21(floor(v_FaceUv * grainScale));
-            albedo *= 1.0 + (midGrain - 0.5) * (v_OpaqueFlags.y * 1.25 * midGrainFade);
         }
+#endif
 
         // Translucent sunlit leaf-canopy backlighting for foliage blocks (native Fancy-forest feel!)
         if (v_OpaqueFlags.z > 0.5) {
@@ -296,9 +297,9 @@ void main() {
 #if VOVKLOD_PASS_CUTOUT
         discard;
 #endif
-        // Ultra-fast extreme-horizon path past 1800m: zero block texture fetches + voxel-aligned rock/foliage grain
-        float farFade = (1.0 - smoothstep(1800.0, 3600.0, eyeDist)) * min(detailScale, 1.0);
-        float farGrain = 1.0 + (hash21(floor(v_FaceUv * 0.25)) - 0.5) * (v_OpaqueFlags.y * 1.35 * farFade);
+        // Ultra-fast extreme-horizon path past 8600m: zero block texture fetches + voxel-aligned rock/foliage grain
+        float farFade = (1.0 - smoothstep(8600.0, 11000.0, eyeDist)) * min(detailScale, 1.0);
+        float farGrain = 1.0 + (hash21(floor(v_FaceUv * 0.25)) - 0.5) * (v_OpaqueFlags.y * 0.65 * farFade);
 #if VOVKLOD_IRIS
         vec3 shadowAmbient = mix(vec3(0.84, 0.89, 0.98), clamp(irisSkySmooth * 0.65 + vec3(0.38), 0.45, 1.05), 0.30);
         vec3 shaderLight = mix(shadowAmbient * 0.86, u_IrisSunColor, v_DirectSunFactor);

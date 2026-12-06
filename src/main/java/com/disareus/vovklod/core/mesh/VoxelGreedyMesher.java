@@ -977,7 +977,9 @@ public final class VoxelGreedyMesher {
             return new MeshResult(0, 0, 0, false, minWorldY, minWorldY);
         }
 
-        // Conservative airtight solid terrain horizon Y: only set when EVERY column in the 64x64 tile has solid ground
+        // Conservative airtight solid terrain horizon Y: only set when EVERY column in the 64x64 tile is
+        // continuously solid from the tile bottom (y=0) up to solidTopY, so floating islands & sky arches
+        // with open air gaps underneath NEVER falsely occlude distant terrain visible below them!
         int solidHorizonY = Integer.MIN_VALUE;
         if (remainingCols == 0) {
             int minTop = Integer.MAX_VALUE;
@@ -986,8 +988,29 @@ public final class VoxelGreedyMesher {
                     minTop = topOpaqueY[i];
                 }
             }
-            if (minTop >= 0) {
-                solidHorizonY = minWorldY + minTop * stride;
+            int airtightTop = -1;
+            for (int y = 0; y <= minTop; y++) {
+                int yBase = y * xzCount;
+                boolean layerAirtight = true;
+                for (int xzIdx = 0; xzIdx < xzCount; xzIdx++) {
+                    int v = voxels[yBase + xzIdx];
+                    if (VoxelSection.isAir(v) || VoxelSection.isWater(v)) {
+                        layerAirtight = false;
+                        break;
+                    }
+                    int blkId = VoxelSection.blockId(v);
+                    if (matCache.cutoutCross(blkId) || (stride == 1 && matCache.subBlockDrop(blkId) > 0)) {
+                        layerAirtight = false;
+                        break;
+                    }
+                }
+                if (!layerAirtight) {
+                    break;
+                }
+                airtightTop = y;
+            }
+            if (airtightTop >= 0) {
+                solidHorizonY = minWorldY + airtightTop * stride;
             }
         }
 
@@ -1407,8 +1430,9 @@ public final class VoxelGreedyMesher {
                     int neighbor = azInBounds ? voxels[rowAz + x] : 0;
                     int blockId = VoxelSection.blockId(v);
                     int subDrop = (stride == 1) ? matCache.subBlockDrop(blockId) : 0;
-                    // Cull internal side faces between adjacent equal/taller flora tufts (wheat/grass/flower patches)
+                    // Cull internal side faces between adjacent equal/taller solid sub-blocks (never cull against alpha-cutout cross flora!)
                     if (subDrop > 0 && !VoxelSection.isAir(neighbor) && !VoxelSection.isWater(neighbor)
+                            && !matCache.cutoutCross(VoxelSection.blockId(neighbor))
                             && matCache.subBlockDrop(VoxelSection.blockId(neighbor)) <= subDrop) {
                         continue;
                     }
@@ -1559,8 +1583,9 @@ public final class VoxelGreedyMesher {
                     int neighbor = axInBounds ? voxels[zBase + ax] : 0;
                     int blockId = VoxelSection.blockId(v);
                     int subDrop = (stride == 1) ? matCache.subBlockDrop(blockId) : 0;
-                    // Cull internal side faces between adjacent equal/taller flora tufts (wheat/grass/flower patches)
+                    // Cull internal side faces between adjacent equal/taller solid sub-blocks (never cull against alpha-cutout cross flora!)
                     if (subDrop > 0 && !VoxelSection.isAir(neighbor) && !VoxelSection.isWater(neighbor)
+                            && !matCache.cutoutCross(VoxelSection.blockId(neighbor))
                             && matCache.subBlockDrop(VoxelSection.blockId(neighbor)) <= subDrop) {
                         continue;
                     }

@@ -111,6 +111,7 @@ class ChunkReadinessTrackerTest {
     @Test
     void tileFullyMaskedMatchesOverworld24SectionMaskAndResetForcesReinit() {
         ChunkReadinessTracker tracker = new ChunkReadinessTracker(-4, 24, 12);
+        assertEquals(0x00FFFFFF, tracker.fullSectionMask());
         assertTrue(tracker.recenter(0, 0));
 
         // Commit only the 24 real Overworld sections (0x00FFFFFF, not 0xFFFFFFFF) for all 16 chunks of tile (0, 0)

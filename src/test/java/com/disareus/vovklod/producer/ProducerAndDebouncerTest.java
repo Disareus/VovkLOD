@@ -320,6 +320,16 @@ class ProducerAndDebouncerTest {
         assertNotNull(woodedBadlands, "Wooded badlands must synthesize oak canopies instead of returning null");
         assertEquals("minecraft:oak_leaves", woodedBadlands.leafBlock());
 
+        var mangrove = NoiseColumnLodGenerator.classifyTreeCanopy("minecraft:mangrove_swamp");
+        assertNotNull(mangrove);
+        assertEquals("minecraft:mangrove_leaves", mangrove.leafBlock(),
+                "Mangrove swamp must never misclassify 'grove' substring as snowy spruce!");
+
+        var tropicalGrove = NoiseColumnLodGenerator.classifyTreeCanopy("terralith:tropical_grove");
+        assertNotNull(tropicalGrove);
+        assertEquals("minecraft:jungle_leaves", tropicalGrove.leafBlock(),
+                "Tropical/jungle groves must synthesize jungle canopies instead of spruce!");
+
         // Synthesize a dark_forest tile at fillStep=1 (3D trees) and verify leaves & logs are placed above ground y=70
         int gridSide = 5;
         NoiseColumnLodGenerator.AnchorSample[] forestAnchors = new NoiseColumnLodGenerator.AnchorSample[gridSide * gridSide];
@@ -386,7 +396,7 @@ class ProducerAndDebouncerTest {
         assertEquals(8, midNear.anchorStep());
         assertEquals(2, midNear.fillStep());
 
-        var outer = StartupLodPrewarmer.selectStartupSteps(80);
+        var outer = StartupLodPrewarmer.selectStartupSteps(88);
         assertEquals(16, outer.anchorStep());
         assertEquals(2, outer.fillStep());
 
@@ -672,6 +682,83 @@ class ProducerAndDebouncerTest {
                 || peakKey.equals("minecraft:deepslate"), "Expected volcanic rock, got " + peakKey);
     }
 
+    @Test
+    void topDownSurfaceProbeAnd3dClimateCachePreventMissingMountainsAndBiomeBleeding() {
+        // Mountain / coastal island rising to Y=128 above a hollow sea-level cave (Y=36..74 air, Y<=35 seafloor)
+        net.minecraft.world.level.levelgen.DensityFunction islandOverCave =
+                new net.minecraft.world.level.levelgen.DensityFunction.SimpleFunction() {
+                    @Override
+                    public double compute(FunctionContext ctx) {
+                        int y = ctx.blockY();
+                        if (y <= 35) {
+                            return 1.0; // seafloor below cave
+                        }
+                        if (y >= 75 && y <= 128) {
+                            return 1.0; // coastal mountain / island above cave!
+                        }
+                        return -1.0; // air (cave at 36..74 and sky > 128)
+                    }
+
+                    @Override
+                    public double minValue() {
+                        return -1.0;
+                    }
+
+                    @Override
+                    public double maxValue() {
+                        return 1.0;
+                    }
+
+                    @Override
+                    public net.minecraft.util.KeyDispatchDataCodec<? extends net.minecraft.world.level.levelgen.DensityFunction> codec() {
+                        return null;
+                    }
+                };
+
+        // Even when previous ocean anchor gave hintY = 35 (inside/below the cave!), top-down scan MUST find Y = 128!
+        int foundTopY = NoiseColumnLodGenerator.findHighestSolidSurfaceTopDown(
+                islandOverCave, 100, 200, -64, 319, 63, 35, 1);
+        assertEquals(128, foundTopY,
+                "Top-down surface probe must never get trapped in caves beneath islands or mountains");
+
+        // 3D climate sampler memoization: probing high altitude (y=220, freezing -0.8) must NOT pollute ground (y=68, warm +0.95 jungle)!
+        net.minecraft.world.level.levelgen.DensityFunction yDependentTemp =
+                new net.minecraft.world.level.levelgen.DensityFunction.SimpleFunction() {
+                    @Override
+                    public double compute(FunctionContext ctx) {
+                        return ctx.blockY() > 150 ? -0.80 : 0.95;
+                    }
+
+                    @Override
+                    public double minValue() {
+                        return -1.0;
+                    }
+
+                    @Override
+                    public double maxValue() {
+                        return 1.0;
+                    }
+
+                    @Override
+                    public net.minecraft.util.KeyDispatchDataCodec<? extends net.minecraft.world.level.levelgen.DensityFunction> codec() {
+                        return null;
+                    }
+                };
+        net.minecraft.world.level.levelgen.DensityFunction zeroFn = net.minecraft.world.level.levelgen.DensityFunctions.zero();
+        net.minecraft.world.level.biome.Climate.Sampler rawSampler = new net.minecraft.world.level.biome.Climate.Sampler(
+                yDependentTemp, zeroFn, zeroFn, zeroFn, zeroFn, zeroFn, java.util.List.of());
+        net.minecraft.world.level.biome.Climate.Sampler compiledSampler =
+                FastDensityCompiler.compileClimateSampler(rawSampler);
+
+        double highSkyTemp = compiledSampler.temperature().compute(
+                new net.minecraft.world.level.levelgen.DensityFunction.SinglePointContext(64, 220, 64));
+        double jungleGroundTemp = compiledSampler.temperature().compute(
+                new net.minecraft.world.level.levelgen.DensityFunction.SinglePointContext(64, 68, 64));
+        assertEquals(-0.80, highSkyTemp, 1e-6);
+        assertEquals(0.95, jungleGroundTemp, 1e-6,
+                "3D climate cache must preserve warm ground temperature after high-altitude sky probes at same (X,Z)");
+    }
+
     @FunctionalInterface
     interface BlockKeyFn {
         String get(int lx, int ly, int lz);
@@ -706,5 +793,27 @@ class ProducerAndDebouncerTest {
         public String biomeKeyQuart(int qx, int qy, int qz) {
             return biomeFn.get(qx, qy, qz);
         }
+    }
+
+    @Test
+    void netherAndEndExtractionPreservesOpenCavernsAndSetsAmbientSkyLight() {
+        // Roof at y=15 (netherrack) + floor at y=0 (netherrack) + open cavern air at y=1..14
+        TestSection cavernSec = new TestSection(
+                0,
+                (lx, ly, lz) -> (ly == 0 || ly == 15) ? "minecraft:netherrack" : "minecraft:air",
+                (lx, ly, lz) -> (ly == 0 || ly == 15)
+                        ? LiveChunkSnapshotExtractor.BlockCategory.OPAQUE_TERRAIN
+                        : LiveChunkSnapshotExtractor.BlockCategory.IGNORED_NON_SOLID,
+                (qx, qy, qz) -> "minecraft:nether_wastes");
+
+        var snap = LiveChunkSnapshotExtractor.extractSnapshot(0, 0, 0, 1, java.util.List.of(cavernSec), false, false);
+        var sec = snap.section(0);
+        // Cavern air at y=2 (below roof y=15) MUST remain air (never sealed as stone!)
+        assertTrue(com.disareus.vovklod.core.model.VoxelSection.isAir(sec.get(8, 2, 8)),
+                "Nether cavern air beneath roof must never be sealed as underground stone");
+        // Floor netherrack must receive ambient skyLight=12 when hasSkyLight=false so Nether/End never render pitch black
+        int floorVox = sec.get(8, 0, 8);
+        assertFalse(com.disareus.vovklod.core.model.VoxelSection.isAir(floorVox));
+        assertEquals(12, com.disareus.vovklod.core.model.VoxelSection.skyLight(floorVox));
     }
 }

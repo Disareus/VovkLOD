@@ -6,13 +6,16 @@ import com.disareus.vovklod.core.model.VoxelChunkSnapshot;
 import com.disareus.vovklod.core.model.VoxelSection;
 import com.disareus.vovklod.render.memory.BufferArenaAllocator;
 import com.disareus.vovklod.render.memory.DirectStagingPool;
-import com.disareus.vovklod.render.memory.TileVramCache;
+import com.disareus.vovklod.render.memory.TileArenaCache;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -70,44 +73,100 @@ class RenderMemoryAndCoordinatorTest {
     }
 
     @Test
-    void tileVramCacheProtectsVisibleDrawsEvictsOffscreenLruAndDrainsDeletions() {
-        AtomicInteger deletedBuffers = new AtomicInteger();
-        AtomicInteger deletedVaos = new AtomicInteger();
+    void tileArenaCacheAllocatesEvictsOffscreenLruReplacesWithoutHolesAndReclaimsEmptyArenas() {
+        AtomicInteger nextId = new AtomicInteger(1);
+        AtomicInteger deletedArenas = new AtomicInteger();
+        AtomicInteger batchBegins = new AtomicInteger();
+        AtomicInteger batchEnds = new AtomicInteger();
+        AtomicInteger copyCalls = new AtomicInteger();
         AtomicInteger evictedCallbacks = new AtomicInteger();
-        TileVramCache cache = new TileVramCache(1000L, id -> deletedBuffers.incrementAndGet(), id -> deletedVaos.incrementAndGet());
-        cache.setEvictionListener((tx, tz) -> {
-            assertEquals(1, tx);
-            assertEquals(0, tz);
-            evictedCallbacks.incrementAndGet();
-        });
 
-        long k0 = TileVramCache.packTileKey(0, 0);
-        long k1 = TileVramCache.packTileKey(1, 0);
-        long k2 = TileVramCache.packTileKey(2, 0);
+        TileArenaCache.ArenaBackend fakeBackend = new TileArenaCache.ArenaBackend() {
+            @Override
+            public int createQuadBuffer(long byteSize) {
+                return nextId.getAndIncrement();
+            }
 
-        cache.putEntry(new TileVramCache.TileGpuEntry(k0, 0, 0, 1, 10, 11, 6, 2, 400L));
-        cache.putEntry(new TileVramCache.TileGpuEntry(k1, 1, 0, 2, 12, 13, 6, 2, 400L));
-        assertEquals(800L, cache.vramAllocatedBytes());
+            @Override
+            public int createQuadTexBuffer(int quadBuffer) {
+                return nextId.getAndIncrement();
+            }
 
-        cache.beginFrame(List.of(k0));
-        assertTrue(cache.canFitUpload(k2, 400L));
-        cache.putEntry(new TileVramCache.TileGpuEntry(k2, 2, 0, 3, 14, 15, 6, 2, 400L));
-        assertTrue(cache.contains(k0));
-        assertFalse(cache.contains(k1));
+            @Override
+            public void copyQuads(int dstQuadBuffer, long dstByteOffset, ByteBuffer quadData, int byteCount) {
+                copyCalls.incrementAndGet();
+            }
+
+            @Override
+            public void deleteArena(int quadBuffer, int quadTexBuffer) {
+                deletedArenas.incrementAndGet();
+            }
+
+            @Override
+            public int createEmptyVao() {
+                return nextId.getAndIncrement();
+            }
+
+            @Override
+            public void deleteEmptyVao(int vaoId) {
+            }
+
+            @Override
+            public void beginUploadBatch() {
+                batchBegins.incrementAndGet();
+            }
+
+            @Override
+            public void endUploadBatch() {
+                batchEnds.incrementAndGet();
+            }
+        };
+
+        // 2 arenas max, each holding 10 quads (160 bytes/arena, 320 bytes max VRAM)
+        TileArenaCache cache = new TileArenaCache(320L, 10, fakeBackend);
+        cache.setEvictionListener((tx, tz) -> evictedCallbacks.incrementAndGet());
+
+        ByteBuffer sixQuads = ByteBuffer.allocate(6 * 16);
+        ByteBuffer fourQuads = ByteBuffer.allocate(4 * 16);
+
+        cache.beginUploadBatch();
+        var e0 = cache.uploadTile(0, 0, 1, sixQuads.duplicate(), null, 36, 36, 0, 0, 64, 0, null, null);
+        var e1 = cache.uploadTile(1, 0, 1, sixQuads.duplicate(), null, 36, 36, 0, 0, 64, 0, null, null);
+        cache.endUploadBatch();
+        assertNotNull(e0);
+        assertNotNull(e1);
+        assertEquals(2, cache.arenas().size());
+        assertEquals(320L, cache.vramAllocatedBytes());
+        assertEquals(1, batchBegins.get());
+        assertEquals(1, batchEnds.get());
+        assertEquals(2, copyCalls.get());
+
+        // Mark tile (0,0) visible on the new frame; (1,0) is offscreen and eligible for LRU eviction
+        long stamp = cache.advanceFrameStamp();
+        TileArenaCache.markSeen(e0, stamp);
+
+        // Uploading tile (2,0) (6 quads) must evict offscreen (1,0), NOT visible (0,0)
+        var e2 = cache.uploadTile(2, 0, 1, sixQuads.duplicate(), null, 36, 36, 0, 0, 64, 0, null, null);
+        assertNotNull(e2);
         assertEquals(1, evictedCallbacks.get());
-        assertEquals(800L, cache.vramAllocatedBytes());
+        assertEquals(2, cache.tileCount());
 
-        assertEquals(3, cache.drainDeletionsOnRenderThread());
-        assertEquals(1, deletedVaos.get());
-        assertEquals(2, deletedBuffers.get());
+        // Mark both (0,0) and (2,0) visible -> VRAM cap protects visible tiles, rejecting (3,0) cleanly
+        long stamp2 = cache.advanceFrameStamp();
+        TileArenaCache.markSeen(e0, stamp2);
+        TileArenaCache.markSeen(e2, stamp2);
+        assertNull(cache.uploadTile(3, 0, 1, sixQuads.duplicate(), null, 36, 36, 0, 0, 64, 0, null, null));
 
-        cache.beginFrame(List.of(k0, k2));
-        assertFalse(cache.canFitUpload(TileVramCache.packTileKey(3, 0), 400L));
+        // Replacing visible (0,0) with a smaller/equal mesh (4 quads) succeeds cleanly without leaving a hole
+        var e0Updated = cache.uploadTile(0, 0, 1, fourQuads.duplicate(), null, 24, 24, 0, 0, 64, 0, null, null);
+        assertNotNull(e0Updated);
+        assertEquals(2, cache.tileCount());
 
+        // Close must release all arenas cleanly
         cache.close();
         assertEquals(0L, cache.vramAllocatedBytes());
-        assertEquals(3, deletedVaos.get());
-        assertEquals(6, deletedBuffers.get());
+        assertEquals(0, cache.tileCount());
+        assertTrue(deletedArenas.get() >= 2);
     }
 
     @Test
@@ -255,6 +314,43 @@ class RenderMemoryAndCoordinatorTest {
             pool.release(slot2);
         } finally {
             pool.close();
+        }
+    }
+
+    @Test
+    void permanentStagingOverflowAtStride16StopsInfiniteRetryLoop() throws Exception {
+        // Tiny 16-byte vertex staging buffer guarantees overflow even at stride=16 (1 quad = 16B, cube needs 6 quads = 96B)
+        DirectStagingPool tinyPool = new DirectStagingPool(2, 16, 64);
+        ExecutorService workers = Executors.newSingleThreadExecutor();
+        try {
+            CanonicalPalette blocks = CanonicalPalette.forBlocks("minecraft:air");
+            CanonicalPalette biomes = CanonicalPalette.forBiomes("minecraft:plains");
+            int stone = blocks.getOrRegister("minecraft:stone");
+            int plains = biomes.getOrRegister("minecraft:plains");
+            VoxelSection solid = VoxelSection.ofUniform(VoxelSection.pack(stone, plains, 15, 0, false, true));
+            VoxelChunkSnapshot snap = new VoxelChunkSnapshot(0, 0, 0, 1, blocks, biomes, new VoxelSection[]{solid});
+
+            LodTileMeshCoordinator coord = new LodTileMeshCoordinator(
+                    (cx, cz) -> CompletableFuture.completedFuture(
+                            (cx == 0 && cz == 0) ? Optional.of(snap) : Optional.empty()),
+                    tinyPool,
+                    (blk, bio, flags, top) -> 0x808080,
+                    workers);
+            try {
+                assertTrue(coord.tryScheduleTile(0, 0, 0, 0, 0, false));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (coord.inFlightCount() > 0 && System.nanoTime() < deadline) {
+                    Thread.sleep(5);
+                }
+                assertEquals(0, coord.inFlightCount());
+                assertEquals(LodTileMeshCoordinator.TileState.READY, coord.getTileState(0, 0),
+                        "Permanent overflow at stride 16 must settle to READY instead of spinning endlessly as DIRTY");
+            } finally {
+                coord.close();
+            }
+        } finally {
+            workers.shutdownNow();
+            tinyPool.close();
         }
     }
 }

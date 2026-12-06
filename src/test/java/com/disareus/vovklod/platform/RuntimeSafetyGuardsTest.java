@@ -177,6 +177,40 @@ class RuntimeSafetyGuardsTest {
 
         assertEquals(4, TurboPreloadMode.EXTREME.selectAnchorStep(40));
         assertEquals(1, TurboPreloadMode.EXTREME.selectFillStep(40));
-        assertEquals(8, TurboPreloadMode.LOW.selectAnchorStep(16));
+        assertEquals(4, TurboPreloadMode.LOW.selectAnchorStep(16));
+        assertEquals(8, TurboPreloadMode.LOW.selectAnchorStep(24));
+        assertEquals(2, TurboPreloadMode.HIGH.selectFillStep(512),
+                "HIGH/EXTREME Turbo modes must keep fillStep <= 2 out to 512 chunks so blocks never turn into 4x4 stairs");
+    }
+
+    @Test
+    void resolveCacheRootIsolatesOverworldNetherEndAndCustomDimensions(@TempDir Path worldRoot) {
+        assertEquals(
+                worldRoot.normalize().resolve("vovklod_cache/overworld"),
+                OverworldLodSession.resolveCacheRoot(worldRoot, net.minecraft.world.level.Level.OVERWORLD));
+        assertEquals(
+                worldRoot.normalize().resolve("vovklod_cache/the_nether"),
+                OverworldLodSession.resolveCacheRoot(worldRoot, net.minecraft.world.level.Level.NETHER));
+        assertEquals(
+                worldRoot.normalize().resolve("vovklod_cache/the_end"),
+                OverworldLodSession.resolveCacheRoot(worldRoot, net.minecraft.world.level.Level.END));
+
+        var customDim = net.minecraft.resources.ResourceKey.create(
+                net.minecraft.core.registries.Registries.DIMENSION,
+                net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("aether", "the_aether"));
+        assertEquals(
+                worldRoot.normalize().resolve("vovklod_cache/dim_aether_the_aether"),
+                OverworldLodSession.resolveCacheRoot(worldRoot, customDim));
+
+        // Multiplayer cache root sanitizes server address (IP:port, traversal attempts) and isolates per dimension
+        assertEquals(
+                worldRoot.normalize().resolve("vovklod_cache/multiplayer/play.example.org_25565/overworld"),
+                OverworldLodSession.resolveMultiplayerCacheRoot(
+                        worldRoot, "Play.Example.Org:25565", net.minecraft.world.level.Level.OVERWORLD));
+        Path sanitized = OverworldLodSession.resolveMultiplayerCacheRoot(
+                worldRoot, "../../evil:server", net.minecraft.world.level.Level.NETHER);
+        assertTrue(sanitized.startsWith(worldRoot.normalize().resolve("vovklod_cache/multiplayer")),
+                "Sanitized multiplayer cache path must stay strictly inside vovklod_cache/multiplayer");
+        assertEquals("the_nether", sanitized.getFileName().toString());
     }
 }

@@ -12,6 +12,7 @@ vovklod_cache/
 
 # IDEs
 .idea/
+.openidea/
 *.iml
 *.ipr
 *.iws

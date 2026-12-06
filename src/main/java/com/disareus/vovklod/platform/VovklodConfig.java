@@ -20,6 +20,7 @@ public final class VovklodConfig {
     public final ModConfigSpec.IntValue maxCacheSizeMb;
     public final ModConfigSpec.BooleanValue enableRendering;
     public final ModConfigSpec.BooleanValue enableCapture;
+    public final ModConfigSpec.BooleanValue enableMultiplayer;
     public final ModConfigSpec.EnumValue<LodBlockQuality> lodBlockQuality;
     public final ModConfigSpec.DoubleValue lodTextureDetail;
     public final ModConfigSpec.BooleanValue disableVanillaChunkFog;
@@ -53,6 +54,11 @@ public final class VovklodConfig {
                 .comment("Enable capturing visited and edited chunks into the LOD cache")
                 .translation("vovklod.config.enableCapture")
                 .define("enableCapture", true);
+
+        this.enableMultiplayer = builder
+                .comment("Enable client-side visited-chunk LOD capture and rendering on remote multiplayer servers (stored under vovklod_cache/multiplayer/)")
+                .translation("vovklod.config.enableMultiplayer")
+                .define("enableMultiplayer", true);
 
         this.lodBlockQuality = builder
                 .comment("LOD mesh resolution preset (LOW, MEDIUM, HIGH=1x1 near blocks, ULTRA=extended 1x1)")

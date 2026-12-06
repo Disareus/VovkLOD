@@ -316,6 +316,14 @@ public final class RealSurfaceRuleEvaluator {
         return key;
     }
 
+    private static float gradientHashFloat(long seed, int x, int y, int z) {
+        long h = seed ^ (x * 0x9E3779B97F4A7C15L) ^ (y * 0xBF58476D1CE4E5B9L) ^ (z * 0x94D049BB133111EBL);
+        h = (h ^ (h >>> 30)) * 0xBF58476D1CE4E5B9L;
+        h = (h ^ (h >>> 27)) * 0x94D049BB133111EBL;
+        h ^= (h >>> 31);
+        return (h >>> 40) * (1.0f / 16777216.0f);
+    }
+
     private static String blockStateToKey(BlockState state) {
         if (state == null) {
             return null;
@@ -568,6 +576,11 @@ public final class RealSurfaceRuleEvaluator {
                 final int yLo = anchorA.resolveY(wgCtx);
                 final int yHi = anchorB.resolveY(wgCtx);
                 final PositionalRandomFactory rng = randomState.getOrCreateRandomFactory(randName);
+                // Derive a world+rule-specific 64-bit seed once at compile time to avoid allocating a RandomSource per voxel
+                final long gradSeed = (rng != null)
+                        ? rng.at(0, 0, 0).nextLong()
+                        : ((long) randName.hashCode() * 0x9E3779B97F4A7C15L);
+                final double invSpan = (yHi > yLo) ? (1.0 / (double) (yHi - yLo)) : 0.0;
                 return ctx -> {
                     int y = ctx.wy;
                     if (y <= yLo) {
@@ -576,8 +589,8 @@ public final class RealSurfaceRuleEvaluator {
                     if (y >= yHi) {
                         return false;
                     }
-                    double prob = Mth.map((double) y, (double) yLo, (double) yHi, 1.0, 0.0);
-                    return rng.at(ctx.wx, y, ctx.wz).nextFloat() < prob;
+                    double prob = (double) (yHi - y) * invSpan;
+                    return gradientHashFloat(gradSeed, ctx.wx, y, ctx.wz) < prob;
                 };
             }
 

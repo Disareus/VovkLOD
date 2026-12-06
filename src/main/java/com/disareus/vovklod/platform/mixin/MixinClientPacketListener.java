@@ -7,7 +7,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
-import net.minecraft.world.level.Level;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
@@ -25,7 +24,8 @@ public class MixinClientPacketListener {
 
     @Inject(method = "handleBlockUpdate", at = @At("TAIL"))
     private void vovklod$onBlockUpdate(ClientboundBlockUpdatePacket packet, CallbackInfo ci) {
-        if (packet == null || this.level == null || this.level.dimension() != Level.OVERWORLD) {
+        OverworldLodSession session = OverworldLodSession.active();
+        if (packet == null || this.level == null || session == null || !this.level.dimension().equals(session.dimension())) {
             return;
         }
         BlockPos pos = packet.getPos();
@@ -36,7 +36,8 @@ public class MixinClientPacketListener {
 
     @Inject(method = "handleChunkBlocksUpdate", at = @At("TAIL"))
     private void vovklod$onChunkBlocksUpdate(ClientboundSectionBlocksUpdatePacket packet, CallbackInfo ci) {
-        if (packet == null || this.level == null || this.level.dimension() != Level.OVERWORLD) {
+        OverworldLodSession session = OverworldLodSession.active();
+        if (packet == null || this.level == null || session == null || !this.level.dimension().equals(session.dimension())) {
             return;
         }
         SectionPos pos = ((AccessorSectionBlocksUpdatePacket) packet).vovklod$getSectionPos();

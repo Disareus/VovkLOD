@@ -1,11 +1,11 @@
 package com.disareus.vovklod.platform.mixin;
 
+import com.disareus.vovklod.platform.OverworldLodSession;
 import com.disareus.vovklod.platform.sodium.ChunkRenderReadinessBridge;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSection;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSectionManager;
 import net.caffeinemc.mods.sodium.client.render.chunk.data.BuiltSectionInfo;
 import net.minecraft.client.Minecraft;
-import net.minecraft.world.level.Level;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -21,12 +21,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 public class MixinRenderSectionManager {
 
     @Unique
-    private static boolean vovklod$isSingleplayerOverworld() {
+    private static boolean vovklod$isSessionActive() {
         Minecraft mc = Minecraft.getInstance();
         return mc != null
                 && mc.level != null
-                && mc.level.dimension() == Level.OVERWORLD
-                && mc.isLocalServer();
+                && (mc.isLocalServer() || OverworldLodSession.active() != null);
     }
 
     @Inject(
@@ -37,7 +36,7 @@ public class MixinRenderSectionManager {
             BuiltSectionInfo info,
             CallbackInfoReturnable<Boolean> cir) {
         if (render != null && info != null && info != BuiltSectionInfo.EMPTY && info.flags != 0
-                && vovklod$isSingleplayerOverworld()) {
+                && vovklod$isSessionActive()) {
             ChunkRenderReadinessBridge.onSectionCommitted(
                     render.getChunkX(),
                     render.getChunkY(),
@@ -47,7 +46,7 @@ public class MixinRenderSectionManager {
 
     @Inject(method = "onChunkRemoved(II)V", at = @At("TAIL"))
     private void vovklod$onChunkRemoved(int x, int z, CallbackInfo ci) {
-        if (vovklod$isSingleplayerOverworld()) {
+        if (vovklod$isSessionActive()) {
             ChunkRenderReadinessBridge.onChunkUnloaded(x, z);
         }
     }

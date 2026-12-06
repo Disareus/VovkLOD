@@ -4,10 +4,10 @@ package com.disareus.vovklod.core.mesh;
  * Configurable 3D voxel resolution presets balancing isotropic LOD0..LOD3 fidelity against memory and build cost.
  */
 public enum LodBlockQuality {
-    LOW(16, 56, 128, 256, 0.90f),
-    MEDIUM(32, 88, 176, 320, 1.05f),
-    HIGH(52, 132, 256, 448, 1.25f),
-    ULTRA(72, 184, 352, 512, 1.45f);
+    LOW(20, 64, 160, 320, 0.95f),
+    MEDIUM(36, 104, 224, 416, 1.10f),
+    HIGH(64, 176, 352, 512, 1.25f),
+    ULTRA(96, 256, 512, 512, 1.45f);
 
     private static final int HYSTERESIS_CHUNKS = 4;
 

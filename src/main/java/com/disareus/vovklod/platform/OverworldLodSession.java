@@ -15,10 +15,13 @@ import com.disareus.vovklod.render.memory.DirectStagingPool;
 import com.disareus.vovklod.storage.LodRegionStore;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.FogRenderer;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -61,6 +64,7 @@ public final class OverworldLodSession implements AutoCloseable {
             int turboInFlight) {
     }
 
+    private final ResourceKey<Level> dimension;
     private final Path cacheRoot;
     private final boolean irisModLoaded;
     private final RuntimeSafetyGuards guards;
@@ -77,6 +81,7 @@ public final class OverworldLodSession implements AutoCloseable {
 
     private volatile boolean cfgEnableRendering;
     private volatile boolean cfgEnableCapture;
+    private volatile boolean cfgEnableMultiplayer;
     private volatile boolean cfgEnableIrisCompat;
     private volatile boolean cfgDisableVanillaChunkFog;
     private volatile int cfgLodRenderDistanceChunks;
@@ -101,11 +106,12 @@ public final class OverworldLodSession implements AutoCloseable {
     private final AtomicBoolean purging = new AtomicBoolean(false);
     private volatile boolean closed;
 
-    private OverworldLodSession(Minecraft mc, ClientLevel overworldLevel, Path cacheRoot) {
+    private OverworldLodSession(Minecraft mc, ClientLevel level, Path cacheRoot) {
+        this.dimension = level.dimension();
         this.cacheRoot = cacheRoot;
         this.irisModLoaded = ModList.get().isLoaded("iris");
         this.guards = new RuntimeSafetyGuards(
-                mc::isLocalServer,
+                () -> mc.isLocalServer() || this.cfgEnableMultiplayer,
                 () -> this.irisModLoaded,
                 RuntimeSafetyGuards::queryIrisShaderActive,
                 key -> notifyOnce(mc, key));
@@ -127,7 +133,9 @@ public final class OverworldLodSession implements AutoCloseable {
                 return t;
             });
 
-            StartupLodPrewarmer.AdoptedSession adopted = StartupLodPrewarmer.adoptStore(cacheRoot);
+            StartupLodPrewarmer.AdoptedSession adopted = (mc.isLocalServer() && this.dimension == Level.OVERWORLD)
+                    ? StartupLodPrewarmer.adoptStore(cacheRoot)
+                    : null;
             if (adopted != null) {
                 createdRegionStore = adopted.store();
                 createdRegionStore.setSoftCapNoticeCallback(
@@ -162,8 +170,8 @@ public final class OverworldLodSession implements AutoCloseable {
             this.stagingPool = createdStagingPool;
 
             this.readinessTracker = new ChunkReadinessTracker(
-                    overworldLevel.getMinSection(),
-                    overworldLevel.getSectionsCount(),
+                    level.getMinSection(),
+                    level.getSectionsCount(),
                     mc.options.getEffectiveRenderDistance(),
                     LOGGER::warn);
             this.lastAppliedQuality = this.cfgLodBlockQuality;
@@ -270,6 +278,57 @@ public final class OverworldLodSession implements AutoCloseable {
         return activeSession;
     }
 
+    public ResourceKey<Level> dimension() {
+        return dimension;
+    }
+
+    /**
+     * Resolves an isolated per-dimension cache directory under {@code <world>/vovklod_cache/}.
+     * Keeps {@code overworld} unchanged for full backward compatibility with existing caches.
+     */
+    public static Path resolveCacheRoot(Path worldRoot, ResourceKey<Level> dim) {
+        return worldRoot.normalize().resolve("vovklod_cache").resolve(dimensionFolderName(dim));
+    }
+
+    /**
+     * Resolves an isolated per-server, per-dimension client cache directory for remote multiplayer servers under
+     * {@code <gameDir>/vovklod_cache/multiplayer/<sanitizedServer>/<dim>/}.
+     */
+    public static Path resolveMultiplayerCacheRoot(Path gameDir, String serverAddress, ResourceKey<Level> dim) {
+        String raw = (serverAddress != null) ? serverAddress.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        String safeServer = raw.replaceAll("[^a-z0-9._-]", "_");
+        while (safeServer.contains("..")) {
+            safeServer = safeServer.replace("..", "_");
+        }
+        if (safeServer.isEmpty() || safeServer.equals(".") || safeServer.equals("_")) {
+            safeServer = "remote_server";
+        }
+        if (safeServer.length() > 64) {
+            safeServer = safeServer.substring(0, 64);
+        }
+        return gameDir.normalize()
+                .resolve("vovklod_cache")
+                .resolve("multiplayer")
+                .resolve(safeServer)
+                .resolve(dimensionFolderName(dim));
+    }
+
+    private static String dimensionFolderName(ResourceKey<Level> dim) {
+        if (dim == null || dim.equals(Level.OVERWORLD)) {
+            return "overworld";
+        }
+        if (dim.equals(Level.NETHER)) {
+            return "the_nether";
+        }
+        if (dim.equals(Level.END)) {
+            return "the_end";
+        }
+        ResourceLocation loc = dim.location();
+        String safeNs = loc.getNamespace().replaceAll("[^a-zA-Z0-9._-]", "_");
+        String safePath = loc.getPath().replaceAll("[^a-zA-Z0-9._-]", "_");
+        return "dim_" + safeNs + "_" + safePath;
+    }
+
     /**
      * Returns the extended {@code far} distance in blocks to report to Iris shaderpacks so their chunk-border fog
      * ({@code borderFog} / {@code FAR_FADE} / {@code EDGE_MIST}) moves out to the LOD horizon instead of obscuring
@@ -287,7 +346,7 @@ public final class OverworldLodSession implements AutoCloseable {
             return vanillaFarBlocks;
         }
         Minecraft mc = Minecraft.getInstance();
-        if (mc.level == null || mc.level.dimension() != Level.OVERWORLD) {
+        if (mc.level == null || !mc.level.dimension().equals(session.dimension)) {
             return vanillaFarBlocks;
         }
         int lodFarBlocks = session.cfgLodRenderDistanceChunks * 16;
@@ -297,6 +356,7 @@ public final class OverworldLodSession implements AutoCloseable {
     private void refreshConfigCache() {
         this.cfgEnableRendering = VovklodConfig.CLIENT.enableRendering.get();
         this.cfgEnableCapture = VovklodConfig.CLIENT.enableCapture.get();
+        this.cfgEnableMultiplayer = VovklodConfig.CLIENT.enableMultiplayer.get();
         this.cfgEnableIrisCompat = VovklodConfig.CLIENT.enableIrisCompat.get();
         this.cfgDisableVanillaChunkFog = VovklodConfig.CLIENT.disableVanillaChunkFog.get();
         this.cfgLodRenderDistanceChunks = VovklodConfig.CLIENT.lodRenderDistanceChunks.get();
@@ -312,21 +372,34 @@ public final class OverworldLodSession implements AutoCloseable {
     }
 
     public static synchronized void openForOverworld(Minecraft mc, ClientLevel level) {
-        if (mc == null || level == null || level.dimension() != Level.OVERWORLD) {
+        openForLevel(mc, level);
+    }
+
+    public static synchronized void openForLevel(Minecraft mc, ClientLevel level) {
+        if (mc == null || level == null) {
             return;
         }
-        if (!mc.isLocalServer()) {
-            IntegratedServerCheckNotice.warnRemoteOnce(mc);
-            return;
-        }
-        IntegratedServer server = mc.getSingleplayerServer();
-        if (server == null) {
-            return;
+        Path root;
+        if (mc.isLocalServer()) {
+            IntegratedServer server = mc.getSingleplayerServer();
+            if (server == null) {
+                return;
+            }
+            root = resolveCacheRoot(server.getWorldPath(LevelResource.ROOT), level.dimension());
+        } else {
+            if (!VovklodConfig.CLIENT.enableMultiplayer.get()) {
+                IntegratedServerCheckNotice.warnRemoteOnce(mc);
+                return;
+            }
+            ServerData serverData = mc.getCurrentServer();
+            String serverId = (serverData != null && serverData.ip != null && !serverData.ip.isBlank())
+                    ? serverData.ip
+                    : "remote_server";
+            root = resolveMultiplayerCacheRoot(mc.gameDirectory.toPath(), serverId, level.dimension());
         }
         if (activeSession != null) {
             closeActive(false);
         }
-        Path root = server.getWorldPath(LevelResource.ROOT).normalize().resolve("vovklod_cache/overworld");
         OverworldLodSession session = new OverworldLodSession(mc, level, root);
         try {
             session.initializeAfterConstruction(mc, level);
@@ -405,28 +478,29 @@ public final class OverworldLodSession implements AutoCloseable {
         if (closed || level == null) {
             return;
         }
-        boolean isOverworld = level.dimension() == Level.OVERWORLD;
+        boolean isSessionDim = level.dimension().equals(this.dimension);
         LocalPlayer player = mc.player;
         int camCx = player != null ? player.chunkPosition().x : 0;
         int camCz = player != null ? player.chunkPosition().z : 0;
         int lodRd = this.cfgLodRenderDistanceChunks;
 
-        if (isOverworld) {
+        if (isSessionDim) {
             int vanillaRd = mc.options.getEffectiveRenderDistance();
             readinessTracker.setMaskedRenderDistance(vanillaRd);
             if (readinessTracker.recenter(camCx, camCz)) {
                 ChunkRenderReadinessBridge.replayInto(readinessTracker);
             }
             // Seal the immediate 5x5 chunks around the player ONLY if Sodium has actually committed sections for them
-            // and the chunk isn't already fully sealed (0xFFFFFFFF)
+            // and the chunk isn't already fully sealed (fullSectionMask, e.g. 0x00FFFFFF for 24-section Overworld)
             if (player == null || player.getY() <= level.getMaxBuildHeight() + 16.0) {
                 int nearRadius = Math.min(2, Math.max(0, vanillaRd - 1));
+                int fullMask = readinessTracker.fullSectionMask();
                 for (int dz = -nearRadius; dz <= nearRadius; dz++) {
                     for (int dx = -nearRadius; dx <= nearRadius; dx++) {
                         int cx = camCx + dx;
                         int cz = camCz + dz;
                         int mask = readinessTracker.getChunkMask(cx, cz);
-                        if (mask != 0 && mask != 0xFFFFFFFF
+                        if (mask != 0 && mask != fullMask
                                 && level.getChunkSource().getChunkNow(cx, cz) != null) {
                             readinessTracker.onChunkCommitted(cx, cz);
                         }
@@ -441,12 +515,13 @@ public final class OverworldLodSession implements AutoCloseable {
             }
         }
 
-        if (!purging.get() && guards.isCaptureAllowed(isOverworld, this.cfgEnableCapture)) {
+        if (!purging.get() && guards.isCaptureAllowed(isSessionDim, this.cfgEnableCapture)) {
             // Do not pass coordinator::markChunkDirty here: extractor's onSnapshotReady marks the tile dirty AFTER recapture!
             debouncer.tickFlush(extractor::markNeedsRecapture, null);
             extractor.drainOnClientTick(level, camCx, camCz, LiveChunkSnapshotExtractor.DEFAULT_TICK_BUDGET_NANOS);
             turboPreloader.tick(
                     mc.getSingleplayerServer(),
+                    this.dimension,
                     camCx,
                     camCz,
                     mc.options.getEffectiveRenderDistance(),
@@ -473,7 +548,7 @@ public final class OverworldLodSession implements AutoCloseable {
         }
 
         guards.evaluateRenderingAllowed(
-                isOverworld,
+                isSessionDim,
                 this.cfgEnableRendering,
                 this.cfgEnableIrisCompat,
                 this::suspendRenderingOnClientThread);
@@ -502,9 +577,9 @@ public final class OverworldLodSession implements AutoCloseable {
         if (irisActive && IrisCompatBridge.isRenderingShadowPass()) {
             return;
         }
-        boolean isOverworld = level.dimension() == Level.OVERWORLD;
+        boolean isSessionDim = level.dimension().equals(this.dimension);
         if (!guards.evaluateRenderingAllowed(
-                isOverworld,
+                isSessionDim,
                 this.cfgEnableRendering,
                 allowIrisCompat,
                 this::suspendRenderingOnClientThread)) {
@@ -544,7 +619,7 @@ public final class OverworldLodSession implements AutoCloseable {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
-        if (mc.level == null || mc.level.dimension() != Level.OVERWORLD) {
+        if (mc.level == null || !mc.level.dimension().equals(this.dimension)) {
             return;
         }
         float pushedFar = Math.max(
@@ -592,9 +667,9 @@ public final class OverworldLodSession implements AutoCloseable {
         if (!this.cfgEnableCapture) {
             debouncer.clear();
         }
-        boolean isOverworld = mc.level != null && mc.level.dimension() == Level.OVERWORLD;
+        boolean isSessionDim = mc.level != null && mc.level.dimension().equals(this.dimension);
         guards.evaluateRenderingAllowed(
-                isOverworld,
+                isSessionDim,
                 this.cfgEnableRendering,
                 this.cfgEnableIrisCompat,
                 this::suspendRenderingOnClientThread);
@@ -631,7 +706,7 @@ public final class OverworldLodSession implements AutoCloseable {
         });
         return regionStore.purgeAll().whenComplete((ignored, err) -> mc.execute(() -> {
             purging.set(false);
-            if (!closed && mc.level != null && mc.level.dimension() == Level.OVERWORLD) {
+            if (!closed && mc.level != null && mc.level.dimension().equals(this.dimension)) {
                 coordinator.invalidateAllGpuTiles();
                 turboPreloader.reset();
                 seedLoadedChunks(mc, mc.level);
@@ -668,8 +743,8 @@ public final class OverworldLodSession implements AutoCloseable {
 
     private boolean isCaptureActive() {
         Minecraft mc = Minecraft.getInstance();
-        boolean isOverworld = mc.level != null && mc.level.dimension() == Level.OVERWORLD;
-        return guards.isCaptureAllowed(isOverworld, this.cfgEnableCapture);
+        boolean isSessionDim = mc.level != null && mc.level.dimension().equals(this.dimension);
+        return guards.isCaptureAllowed(isSessionDim, this.cfgEnableCapture);
     }
 
     private void onColorsRebuilt() {
@@ -712,7 +787,7 @@ public final class OverworldLodSession implements AutoCloseable {
         }
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc.level;
-        if (level != null && level.dimension() == Level.OVERWORLD && this.cfgEnableCapture && !purging.get()) {
+        if (level != null && level.dimension().equals(this.dimension) && this.cfgEnableCapture && !purging.get()) {
             // Synchronously snapshot pending debounced player edits BEFORE marking extractor/store closed!
             debouncer.flushAllSync(extractor::markNeedsRecapture);
             extractor.drainPendingSync(level);
@@ -727,9 +802,8 @@ public final class OverworldLodSession implements AutoCloseable {
         coordinator.close();
         renderer.close();
 
-        CompletableFuture<Void> closeFut = regionStore.closeAsync();
-        PENDING_CLOSES.put(cacheRoot, closeFut);
-        closeFut.whenComplete((ignored, err) -> {
+        CompletableFuture<Void> storeCloseFut = regionStore.closeAsync();
+        CompletableFuture<Void> fullCloseFut = storeCloseFut.handle((ignored, err) -> {
             workerPool.shutdown();
             try {
                 if (!workerPool.awaitTermination(3L, TimeUnit.SECONDS)) {
@@ -743,11 +817,13 @@ public final class OverworldLodSession implements AutoCloseable {
             // Final drain AFTER all workers have exited so zero off-heap DirectStagingPool slots can leak!
             coordinator.drainPendingUploadsOnShutdown();
             stagingPool.close();
-            PENDING_CLOSES.remove(cacheRoot, closeFut);
+            return null;
         });
+        PENDING_CLOSES.put(cacheRoot, fullCloseFut);
+        fullCloseFut.whenComplete((ignored, err) -> PENDING_CLOSES.remove(cacheRoot, fullCloseFut));
         if (waitForFlush) {
             try {
-                closeFut.get(10L, TimeUnit.SECONDS);
+                fullCloseFut.get(10L, TimeUnit.SECONDS);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             } catch (Exception ex) {

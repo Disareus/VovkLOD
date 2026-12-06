@@ -278,9 +278,9 @@ void main() {
     v_SunCatch = (0.35 + 0.65 * max(sunDot, 0.0)) * dayFactor * sunContrast;
 
     // Only fetch mip-4 average on provoking vertices (triVert 2 & 5) when fragment shader actually blends/uses v_TexAvg!
-    // Matches fragment blendOut at 1400..1800m (1320^2 = 1742400.0), skipping vertex texture fetches on near/mid terrain.
+    // Matches fragment blendOut at 7600..8600m with >320m greedy-quad diagonal margin (7211^2 ~= 52000000.0).
     bool needFarAvg = (triVert == 2u || triVert == 5u)
-            && (u_RenderParams.x < 0.999 || dot(relPos, relPos) > 1742400.0);
+            && (u_RenderParams.x < 0.999 || dot(relPos, relPos) > 52000000.0);
     vec4 texAvg = vec4(1.0);
     if (needFarAvg) {
         int maxLayer = max(0, int(u_MaskParams.w));

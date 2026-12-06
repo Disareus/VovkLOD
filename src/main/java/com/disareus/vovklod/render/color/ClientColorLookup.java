@@ -970,9 +970,13 @@ public final class ClientColorLookup implements ColorResolver {
                     out[off + 2] = (byte) (cb / cnt);
                     out[off + 3] = preserveTransparency ? (byte) (ca / total) : (byte) 0xFF;
                 } else if (preserveTransparency) {
-                    out[off] = 0;
-                    out[off + 1] = 0;
-                    out[off + 2] = 0;
+                    // Seed with sprite's average RGB (never black 0,0,0!) and dilate exact neighbor colors below
+                    int avgR = validCount > 0 ? Math.min(255, Math.round(rSum / (float) validCount)) : 128;
+                    int avgG = validCount > 0 ? Math.min(255, Math.round(gSum / (float) validCount)) : 128;
+                    int avgB = validCount > 0 ? Math.min(255, Math.round(bSum / (float) validCount)) : 128;
+                    out[off] = (byte) avgR;
+                    out[off + 1] = (byte) avgG;
+                    out[off + 2] = (byte) avgB;
                     out[off + 3] = 0;
                 } else {
                     out[off] = (byte) fillR;
@@ -982,7 +986,68 @@ public final class ClientColorLookup implements ColorResolver {
                 }
             }
         }
+        if (preserveTransparency) {
+            dilateTransparentBorderColors(out);
+        }
         return out;
+    }
+
+    /**
+     * Dilates opaque neighbor texel RGB into adjacent {@code alpha == 0} texels (keeping {@code alpha = 0})
+     * across 3 iterations so {@code GL_LINEAR} hardware filtering never blends dark/mismatched outlines around
+     * grass blades, ferns, or flower petals.
+     */
+    public static void dilateTransparentBorderColors(byte[] rgba16) {
+        boolean[] filled = new boolean[TEX_SIZE * TEX_SIZE];
+        for (int i = 0; i < TEX_SIZE * TEX_SIZE; i++) {
+            filled[i] = (rgba16[i * 4 + 3] & 0xFF) >= 32;
+        }
+        byte[] next = rgba16.clone();
+        boolean[] nextFilled = filled.clone();
+        for (int pass = 0; pass < 3; pass++) {
+            boolean anyChanged = false;
+            for (int y = 0; y < TEX_SIZE; y++) {
+                for (int x = 0; x < TEX_SIZE; x++) {
+                    int idx = y * TEX_SIZE + x;
+                    if (filled[idx]) {
+                        continue;
+                    }
+                    int rSum = 0;
+                    int gSum = 0;
+                    int bSum = 0;
+                    int nCount = 0;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        int ny = y + dy;
+                        if (ny < 0 || ny >= TEX_SIZE) continue;
+                        for (int dx = -1; dx <= 1; dx++) {
+                            int nx = x + dx;
+                            if (nx < 0 || nx >= TEX_SIZE || (dx == 0 && dy == 0)) continue;
+                            int nIdx = ny * TEX_SIZE + nx;
+                            if (filled[nIdx]) {
+                                int nOff = nIdx * 4;
+                                rSum += rgba16[nOff] & 0xFF;
+                                gSum += rgba16[nOff + 1] & 0xFF;
+                                bSum += rgba16[nOff + 2] & 0xFF;
+                                nCount++;
+                            }
+                        }
+                    }
+                    if (nCount > 0) {
+                        int off = idx * 4;
+                        next[off] = (byte) (rSum / nCount);
+                        next[off + 1] = (byte) (gSum / nCount);
+                        next[off + 2] = (byte) (bSum / nCount);
+                        nextFilled[idx] = true;
+                        anyChanged = true;
+                    }
+                }
+            }
+            if (!anyChanged) {
+                break;
+            }
+            System.arraycopy(next, 0, rgba16, 0, LAYER_BYTES);
+            System.arraycopy(nextFilled, 0, filled, 0, filled.length);
+        }
     }
 
     private static TextureAtlasSnapshot createFallbackAtlas() {

@@ -140,19 +140,27 @@ public final class FastDensityCompiler {
         DensityFunction initial = safeMapAll(router.initialDensityWithoutJaggedness(), visitor);
         DensityFunction fin = safeMapAll(router.finalDensity(), visitor);
 
-        Climate.Sampler baseSampler = randomState.sampler();
-        Climate.Sampler compiledSampler = baseSampler;
-        if (baseSampler != null) {
-            compiledSampler = new Climate.Sampler(
-                    wrap2DIfNeeded(safeMapAll(baseSampler.temperature(), visitor)),
-                    wrap2DIfNeeded(safeMapAll(baseSampler.humidity(), visitor)),
-                    wrap2DIfNeeded(safeMapAll(baseSampler.continentalness(), visitor)),
-                    wrap2DIfNeeded(safeMapAll(baseSampler.erosion(), visitor)),
-                    safeMapAll(baseSampler.depth(), visitor),
-                    wrap2DIfNeeded(safeMapAll(baseSampler.weirdness(), visitor)),
-                    baseSampler.spawnTarget());
-        }
+        Climate.Sampler compiledSampler = compileClimateSampler(randomState.sampler());
         return new CompiledRouter(randomState, initial, fin, compiledSampler);
+    }
+
+    /**
+     * Compiles a 3D-memoized {@link Climate.Sampler} with its own visitor so high-altitude density probes
+     * never overwrite 3D {@code temperature}/{@code humidity} at ground level.
+     */
+    public static Climate.Sampler compileClimateSampler(Climate.Sampler baseSampler) {
+        if (baseSampler == null) {
+            return null;
+        }
+        MemoizingVisitor climateVisitor = new MemoizingVisitor();
+        return new Climate.Sampler(
+                wrap3DIfNeeded(safeMapAll(baseSampler.temperature(), climateVisitor)),
+                wrap3DIfNeeded(safeMapAll(baseSampler.humidity(), climateVisitor)),
+                wrap3DIfNeeded(safeMapAll(baseSampler.continentalness(), climateVisitor)),
+                wrap3DIfNeeded(safeMapAll(baseSampler.erosion(), climateVisitor)),
+                wrap3DIfNeeded(safeMapAll(baseSampler.depth(), climateVisitor)),
+                wrap3DIfNeeded(safeMapAll(baseSampler.weirdness(), climateVisitor)),
+                baseSampler.spawnTarget());
     }
 
     private static DensityFunction safeMapAll(DensityFunction fn, DensityFunction.Visitor visitor) {
@@ -170,11 +178,11 @@ public final class FastDensityCompiler {
         }
     }
 
-    private static DensityFunction wrap2DIfNeeded(DensityFunction fn) {
-        if (fn == null || fn instanceof Memo2D || fn instanceof FlatMemo2D) {
+    private static DensityFunction wrap3DIfNeeded(DensityFunction fn) {
+        if (fn == null || fn instanceof Memo2D || fn instanceof FlatMemo2D || fn instanceof Memo3D) {
             return fn;
         }
-        return new Memo2D(fn);
+        return new Memo3D(fn);
     }
 
     /**
